@@ -1,0 +1,102 @@
+# Development config for the LLM gateway.
+# Environment variables are expanded at load time.
+# With no REDIS_ADDR the gateway uses in-process cache, usage and rate limits.
+
+server:
+  addr: "${GATEWAY_ADDR}"   # empty means :8080
+  read_timeout: 30s
+  write_timeout: 0s        # 0 keeps streaming responses open
+  max_body_bytes: 2097152
+  log_level: info
+
+redis:
+  addr: "${REDIS_ADDR}"    # e.g. "127.0.0.1:6379"; empty means memory only. Redis stores cache, usage and rate limits.
+  password: "${REDIS_PASSWORD}"
+  db: 0
+  prefix: "gw:"
+
+cache:
+  enabled: true
+  ttl: 10m
+  max_entries: 2000
+  max_temperature: 0.2     # cache only deterministic-ish requests
+
+guardrails:
+  enabled: true
+  max_input_chars: 32000
+  block_prompt_injection: false   # true rejects instead of flagging
+  pii_action: redact              # allow | redact | block
+  pii_entities: [email, phone, ssn, credit_card, api_key, private_key]
+  redact_output: true
+  blocked_input_patterns: []
+  blocked_output_patterns: []
+
+routing:
+  default: fast
+  strategy: priority        # priority | cheapest
+  max_attempts: 2
+  retry_backoff: 150ms
+  rules:
+    - route: smart
+      min_prompt_tokens: 1500
+    - route: local
+      prompt_contains: ["summarise", "summarize", "classify"]
+
+providers:
+  mock:
+    type: mock
+    reply_prefix: "Hello"
+  openai:
+    type: openai
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    timeout: 120s
+  ollama:
+    type: openai
+    base_url: http://127.0.0.1:11434/v1
+    api_key: ollama
+    timeout: 60s
+
+models:
+  mock-small:
+    provider: mock
+    model: mock-small
+    input_price_per_million: 0.10
+    output_price_per_million: 0.40
+    context_window: 32000
+  gpt-4o-mini:
+    provider: openai
+    model: gpt-4o-mini
+    input_price_per_million: 0.15
+    output_price_per_million: 0.60
+    context_window: 128000
+  gpt-4o:
+    provider: openai
+    model: gpt-4o
+    input_price_per_million: 2.50
+    output_price_per_million: 10.00
+    context_window: 128000
+  llama3.1-8b:
+    provider: ollama
+    model: llama3.1:8b
+    input_price_per_million: 0
+    output_price_per_million: 0
+    context_window: 32000
+
+routes:
+  - name: fast
+    description: Cheap model for short prompts
+    models: [mock-small, gpt-4o-mini]
+  - name: smart
+    description: Strong model with a cheap fallback
+    models: [gpt-4o, gpt-4o-mini]
+  - name: local
+    description: Self-hosted model, no per-token cost
+    models: [llama3.1-8b, mock-small]
+
+keys:
+  - name: dev
+    value: "sk-gw-dev-0001"
+    budget_usd: 5.00        # daily budget in USD, 0 means unlimited
+    rate_limit_rpm: 120
+    allowed_routes: ["*"]

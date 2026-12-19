@@ -1,0 +1,660 @@
+// Package gateway runs the request pipeline: authenticate, check budget and
+// limits, guardrails, cache, route, call a provider, guard the output, then
+// record tokens and cost.
+package gateway
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/freebuff/llm-gateway/internal/cache"
+	"github.com/freebuff/llm-gateway/internal/config"
+	"github.com/freebuff/llm-gateway/internal/cost"
+	"github.com/freebuff/llm-gateway/internal/guardrails"
+	"github.com/freebuff/llm-gateway/internal/llm"
+	"github.com/freebuff/llm-gateway/internal/provider"
+	"github.com/freebuff/llm-gateway/internal/ratelimit"
+	"github.com/freebuff/llm-gateway/internal/router"
+	"github.com/freebuff/llm-gateway/internal/telemetry"
+	"github.com/freebuff/llm-gateway/internal/usage"
+)
+
+type Deps struct {
+	Config    *config.Config
+	Router    *router.Router
+	Providers map[string]provider.Provider
+	Cache     cache.Cache
+	Guard     *guardrails.Engine
+	Usage     usage.Store
+	Limiter   ratelimit.Limiter
+	Telemetry *telemetry.Telemetry
+	Log       *slog.Logger
+}
+
+type Gateway struct {
+	cfg       *config.Config
+	keys      map[string]config.KeyConfig
+	router    *router.Router
+	providers map[string]provider.Provider
+	cache     cache.Cache
+	guard     *guardrails.Engine
+	costs     *cost.Calculator
+	usage     usage.Store
+	tel       *telemetry.Telemetry
+	limiter   ratelimit.Limiter
+	log       *slog.Logger
+	now       func() time.Time
+}
+
+func New(d Deps) *Gateway {
+	if d.Log == nil {
+		d.Log = slog.Default()
+	}
+	if d.Limiter == nil {
+		d.Limiter = ratelimit.New()
+	}
+	g := &Gateway{
+		cfg:       d.Config,
+		keys:      map[string]config.KeyConfig{},
+		router:    d.Router,
+		providers: d.Providers,
+		cache:     d.Cache,
+		guard:     d.Guard,
+		costs:     cost.New(d.Config.Models),
+		usage:     d.Usage,
+		tel:       d.Telemetry,
+		limiter:   d.Limiter,
+		log:       d.Log,
+		now:       time.Now,
+	}
+	for _, k := range d.Config.Keys {
+		g.keys[k.Value] = k
+	}
+	return g
+}
+
+type principalKey struct{}
+
+// Principal is the authenticated gateway key of a request.
+type Principal struct {
+	Name          string
+	BudgetUSD     float64
+	AllowedRoutes []string
+}
+
+func WithPrincipal(ctx context.Context, p Principal) context.Context {
+	return context.WithValue(ctx, principalKey{}, p)
+}
+
+func PrincipalFrom(ctx context.Context) (Principal, bool) {
+	p, ok := ctx.Value(principalKey{}).(Principal)
+	return p, ok
+}
+
+// Authenticate resolves a bearer token to a principal. An empty key set turns
+// authentication off for local use.
+func (g *Gateway) Authenticate(token string) (Principal, bool) {
+	if len(g.keys) == 0 {
+		return Principal{Name: "anonymous"}, true
+	}
+	token = strings.TrimSpace(token)
+	token = strings.TrimPrefix(token, "Bearer ")
+	k, ok := g.keys[token]
+	if !ok {
+		return Principal{}, false
+	}
+	return Principal{Name: k.Name, BudgetUSD: k.BudgetUSD, AllowedRoutes: k.AllowedRoutes}, true
+}
+
+func (g *Gateway) AuthEnabled() bool { return len(g.keys) > 0 }
+
+type ModelInfo struct {
+	ID          string `json:"id"`
+	Object      string `json:"object"`
+	OwnedBy     string `json:"owned_by"`
+	Description string `json:"description,omitempty"`
+}
+
+func (g *Gateway) Models() []ModelInfo {
+	out := []ModelInfo{}
+	for _, rt := range g.router.Routes() {
+		out = append(out, ModelInfo{ID: rt.Name, Object: "model", OwnedBy: "gateway", Description: rt.Description})
+	}
+	return out
+}
+
+// Summary returns usage for a key.
+func (g *Gateway) Summary(ctx context.Context, key string, days int) (usage.Summary, error) {
+	s, err := g.usage.Summary(ctx, key, days)
+	if err != nil {
+		return s, err
+	}
+	for _, k := range g.cfg.Keys {
+		if k.Name == key {
+			s.BudgetUSD = k.BudgetUSD
+		}
+	}
+	return s, nil
+}
+
+func (g *Gateway) Health(ctx context.Context) (string, bool) {
+	if err := g.cache.Ping(ctx); err != nil {
+		return "cache unavailable: " + err.Error(), false
+	}
+	return "ok", true
+}
+
+func (g *Gateway) writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (g *Gateway) writeError(w http.ResponseWriter, status int, code, kind, msg string) {
+	g.writeJSON(w, status, llm.ErrorResponse{Error: llm.APIError{Message: msg, Type: kind, Code: code}})
+}
+
+// ChatCompletions handles POST /v1/chat/completions.
+func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
+	started := g.now()
+	ctx := r.Context()
+	principal, ok := PrincipalFrom(ctx)
+	if !ok {
+		principal, ok = g.Authenticate(r.Header.Get("Authorization"))
+	}
+	if !ok {
+		g.writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication_error", "missing or invalid gateway key")
+		g.requests(ctx, "unknown", "unknown", "unknown", "401")
+		return
+	}
+
+	ctx, span := g.tel.Tracer.Start(ctx, "gen_ai.chat",
+		trace.WithSpanKind(trace.SpanKindServer),
+		trace.WithAttributes(
+			telemetry.AttrOperation("chat"),
+			attribute.String("gateway.key", principal.Name),
+			attribute.String("http.request.method", r.Method),
+			attribute.String("url.path", r.URL.Path),
+		))
+	defer span.End()
+
+	routeName := "unknown"
+	finish := func(status int, cacheState string, rec *usage.Record) {
+		elapsed := g.now().Sub(started)
+		attrs := []attribute.KeyValue{
+			attribute.String("gateway.route", routeName),
+			attribute.String("gateway.key", principal.Name),
+			attribute.String("gateway.cache", cacheState),
+			attribute.String("http.response.status_code", fmt.Sprint(status)),
+		}
+		g.tel.Requests.Add(ctx, 1, metricOpts(attrs))
+		g.tel.Latency.Record(ctx, elapsed.Seconds(), metricOpts(attrs))
+		if rec != nil {
+			rec.Status = status
+			rec.LatencyMS = elapsed.Milliseconds()
+			rec.At = g.now()
+			rec.Key = principal.Name
+			rec.Route = routeName
+			if err := g.usage.Add(context.WithoutCancel(ctx), *rec); err != nil {
+				g.log.Warn("record usage", "err", err)
+			}
+			g.tel.Tokens.Add(ctx, int64(rec.PromptTokens), metricOpts([]attribute.KeyValue{
+				attribute.String("gen_ai.token.type", "input"),
+			}))
+			g.tel.Tokens.Add(ctx, int64(rec.CompletionTokens), metricOpts([]attribute.KeyValue{
+				attribute.String("gen_ai.token.type", "output"),
+			}))
+			g.tel.Cost.Add(ctx, rec.CostUSD, metricOpts([]attribute.KeyValue{
+				attribute.String("gateway.route", routeName),
+				attribute.String("gen_ai.request.model", rec.Model),
+			}))
+		}
+	}
+
+	if !g.limiter.Allow(ctx, principal.Name, g.rpm(principal.Name)) {
+		span.SetStatus(codes.Error, "rate limited")
+		w.Header().Set("Retry-After", "60")
+		g.writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "rate_limit_error", "too many requests for this gateway key")
+		finish(http.StatusTooManyRequests, "bypass", nil)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, g.cfg.Server.MaxBodyBytes+1))
+	if err != nil {
+		g.writeError(w, http.StatusBadRequest, "invalid_body", "invalid_request_error", "cannot read request body")
+		finish(http.StatusBadRequest, "bypass", nil)
+		return
+	}
+	if int64(len(body)) > g.cfg.Server.MaxBodyBytes {
+		g.writeError(w, http.StatusRequestEntityTooLarge, "body_too_large", "invalid_request_error", "request body is too large")
+		finish(http.StatusRequestEntityTooLarge, "bypass", nil)
+		return
+	}
+
+	var req llm.ChatRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		g.writeError(w, http.StatusBadRequest, "invalid_json", "invalid_request_error", "request body is not valid JSON: "+err.Error())
+		finish(http.StatusBadRequest, "bypass", nil)
+		return
+	}
+	if len(req.Messages) == 0 {
+		g.writeError(w, http.StatusBadRequest, "no_messages", "invalid_request_error", "messages must contain at least one message")
+		finish(http.StatusBadRequest, "bypass", nil)
+		return
+	}
+
+	// Budget check before any paid work.
+	today := g.now()
+	if principal.BudgetUSD > 0 {
+		spent, err := g.usage.SpentOn(ctx, principal.Name, today)
+		if err != nil {
+			g.log.Warn("read spend", "err", err)
+		}
+		if spent >= principal.BudgetUSD {
+			g.writeError(w, http.StatusPaymentRequired, "budget_exceeded", "insufficient_quota",
+				fmt.Sprintf("daily budget of %.2f USD is used up (spent %.4f USD today)", principal.BudgetUSD, spent))
+			finish(http.StatusPaymentRequired, "bypass", nil)
+			return
+		}
+	}
+
+	input, blocked, findings := g.checkInput(&req)
+	for _, f := range findings {
+		g.tel.Guardrail.Add(ctx, int64(f.Count), metricOpts([]attribute.KeyValue{
+			attribute.String("gateway.guardrail.stage", "input"),
+			attribute.String("gateway.guardrail.type", f.Type),
+		}))
+	}
+	if blocked != "" {
+		span.SetStatus(codes.Error, "guardrail blocked input")
+		g.writeError(w, http.StatusBadRequest, "guardrail_violation", "invalid_request_error", blocked)
+		finish(http.StatusBadRequest, "bypass", nil)
+		return
+	}
+	promptText := req.PromptText()
+	promptTokens := cost.EstimateTokens(promptText)
+	span.SetAttributes(attribute.Int("gen_ai.usage.input_tokens", promptTokens))
+
+	route, targets, err := g.router.Resolve(req.Model, promptTokens, promptText)
+	if err != nil {
+		g.writeError(w, http.StatusBadRequest, "unknown_model", "invalid_request_error", err.Error())
+		finish(http.StatusBadRequest, "bypass", nil)
+		return
+	}
+	routeName = route.Name
+	span.SetAttributes(attribute.String("gateway.route", route.Name))
+
+	if !allowed(principal, route) {
+		g.writeError(w, http.StatusForbidden, "route_not_allowed", "permission_error",
+			fmt.Sprintf("this key may not use route %q", route.Name))
+		finish(http.StatusForbidden, "bypass", nil)
+		return
+	}
+
+	cacheable := g.cacheable(&req)
+	cacheState := "bypass"
+	var cacheKey string
+	if cacheable {
+		cacheKey, err = cache.Key(struct {
+			Version   int             `json:"v"`
+			Model     string          `json:"model"`
+			Messages  []llm.Message   `json:"messages"`
+			Temp      *float64        `json:"temperature,omitempty"`
+			TopP      *float64        `json:"top_p,omitempty"`
+			MaxTokens *int            `json:"max_tokens,omitempty"`
+			MaxComp   *int            `json:"max_completion_tokens,omitempty"`
+			Stop      json.RawMessage `json:"stop,omitempty"`
+			Tools     json.RawMessage `json:"tools,omitempty"`
+			Seed      *int64          `json:"seed,omitempty"`
+			N         *int            `json:"n,omitempty"`
+			Format    json.RawMessage `json:"response_format,omitempty"`
+		}{1, req.Model, req.Messages, req.Temperature, req.TopP, req.MaxTokens, req.MaxCompletionTokens,
+			req.Stop, req.Tools, req.Seed, req.N, req.ResponseFormat})
+		if err != nil {
+			g.log.Warn("build cache key", "err", err)
+			cacheable = false
+		}
+	}
+
+	if cacheable {
+		if raw, hit, err := g.cache.Get(ctx, cacheKey); err == nil && hit {
+			var cached llm.ChatResponse
+			if json.Unmarshal(raw, &cached) == nil {
+				cacheState = "hit"
+				g.tel.CacheHits.Add(ctx, 1, metricOpts([]attribute.KeyValue{attribute.String("gateway.cache.result", "hit")}))
+				span.SetAttributes(attribute.Bool("gateway.cache.hit", true))
+				g.setResponseHeaders(w, route.Name, "cache", cached.Model, "hit", 0, 0)
+				g.writeJSON(w, http.StatusOK, &cached)
+				in, out := 0, 0
+				if cached.Usage != nil {
+					in, out = cached.Usage.PromptTokens, cached.Usage.CompletionTokens
+				}
+				rec := &usage.Record{Cache: "hit", Model: cached.Model, Provider: "cache", PromptTokens: in, CompletionTokens: out}
+				finish(http.StatusOK, cacheState, rec)
+				return
+			}
+		}
+		cacheState = "miss"
+		g.tel.CacheHits.Add(ctx, 1, metricOpts([]attribute.KeyValue{attribute.String("gateway.cache.result", "miss")}))
+	}
+
+	attempts := g.cfg.Routing.MaxAttempts
+	if attempts > len(targets) {
+		attempts = len(targets)
+	}
+	var lastErr error
+	used := 0
+	for i := 0; i < attempts; i++ {
+		target := targets[i]
+		if i > 0 && g.cfg.Routing.RetryBackoff.Duration > 0 {
+			select {
+			case <-time.After(g.cfg.Routing.RetryBackoff.Duration):
+			case <-ctx.Done():
+			}
+		}
+		used++
+		prov, ok := g.providers[target.Provider]
+		if !ok {
+			lastErr = &provider.Error{Provider: target.Provider, Message: "provider not configured"}
+			continue
+		}
+
+		pctx, pspan := g.tel.Tracer.Start(ctx, "gen_ai.provider.request",
+			trace.WithAttributes(
+				telemetry.AttrProvider(target.Provider),
+				telemetry.AttrModel(target.Model),
+				attribute.String("gateway.target", target.Key),
+				attribute.Int("gateway.attempt", i+1),
+			))
+		res, err := prov.Do(pctx, &req, target.Model)
+		if err != nil {
+			pspan.RecordError(err)
+			pspan.SetStatus(codes.Error, err.Error())
+			pspan.End()
+			lastErr = err
+			var pe *provider.Error
+			if errors.As(err, &pe) && pe.Fatal() {
+				break
+			}
+			g.log.Warn("provider failed, trying next", "provider", target.Provider, "model", target.Model, "err", err)
+			continue
+		}
+
+		if res.Stream != nil {
+			pspan.SetAttributes(telemetry.AttrUsage(promptTokens, 0)...)
+			pspan.End()
+			g.stream(w, ctx, &req, res, route.Name, target, promptTokens, finish, span)
+			return
+		}
+
+		pspan.End()
+		g.complete(w, ctx, &req, res, route.Name, target, promptTokens, cacheable, cacheKey, cacheState, used, finish, span, blockedFindings(findings))
+		return
+	}
+
+	// Every attempt failed.
+	span.RecordError(lastErr)
+	span.SetStatus(codes.Error, "all providers failed")
+	status := http.StatusBadGateway
+	code := "upstream_error"
+	msg := "all upstream providers failed"
+	var pe *provider.Error
+	if errors.As(lastErr, &pe) {
+		if pe.Fatal() {
+			status = pe.Status
+			code = "upstream_rejected"
+			msg = pe.Message
+		} else if pe.Status > 0 {
+			msg = fmt.Sprintf("all upstream providers failed (last: status %d)", pe.Status)
+		}
+	}
+	if lastErr != nil && !errors.As(lastErr, &pe) {
+		msg = "all upstream providers failed: " + lastErr.Error()
+	}
+	g.writeError(w, status, code, "upstream_error", msg)
+	finish(status, cacheState, &usage.Record{Model: targets[0].Key, Provider: targets[0].Provider})
+	_ = input
+}
+
+// checkInput applies guardrails to every message. Returned findings are for
+// metrics; blocked is non-empty when the request must stop.
+func (g *Gateway) checkInput(req *llm.ChatRequest) (string, string, []guardrails.Finding) {
+	if g.guard == nil {
+		return req.PromptText(), "", nil
+	}
+	var findings []guardrails.Finding
+	blocked := ""
+	for i := range req.Messages {
+		m := &req.Messages[i]
+		text := m.Text()
+		if text == "" {
+			continue
+		}
+		res := g.guard.InspectInput(text)
+		findings = append(findings, res.Findings...)
+		if res.Blocked {
+			blocked = res.Reason
+			break
+		}
+		if res.Text != text && m.IsPlainText() {
+			m.Content, _ = json.Marshal(res.Text)
+		}
+	}
+	return req.PromptText(), blocked, findings
+}
+
+func blockedFindings(f []guardrails.Finding) []guardrails.Finding { return f }
+
+func (g *Gateway) complete(w http.ResponseWriter, ctx context.Context, req *llm.ChatRequest,
+	res *provider.Result, routeName string, target router.Target, promptTokens int,
+	cacheable bool, cacheKey, cacheState string, attempts int, finish func(int, string, *usage.Record), span trace.Span, _ []guardrails.Finding) {
+
+	resp := res.Response
+	if resp == nil {
+		g.writeError(w, http.StatusBadGateway, "empty_response", "upstream_error", "provider returned an empty response")
+		finish(http.StatusBadGateway, cacheState, nil)
+		return
+	}
+
+	if g.guard != nil {
+		text := resp.Text()
+		out := g.guard.InspectOutput(text)
+		for _, f := range out.Findings {
+			g.tel.Guardrail.Add(ctx, int64(f.Count), metricOpts([]attribute.KeyValue{
+				attribute.String("gateway.guardrail.stage", "output"),
+				attribute.String("gateway.guardrail.type", f.Type),
+			}))
+		}
+		if out.Blocked {
+			span.SetStatus(codes.Error, "guardrail blocked output")
+			g.writeError(w, http.StatusBadGateway, "output_blocked", "guardrail_error", "the model response was blocked by an output policy")
+			finish(http.StatusBadGateway, cacheState, &usage.Record{Model: target.Key, Provider: target.Provider,
+				PromptTokens: promptTokens, CompletionTokens: cost.EstimateTokens(text)})
+			return
+		}
+		if out.Text != text && text != "" {
+			resp.SetText(out.Text)
+		}
+	}
+
+	in, out := promptTokens, 0
+	if res.Usage != nil {
+		in, out = res.Usage.PromptTokens, res.Usage.CompletionTokens
+	} else {
+		out = cost.EstimateTokens(resp.Text())
+	}
+	if resp.Usage == nil {
+		resp.Usage = &llm.Usage{PromptTokens: in, CompletionTokens: out, TotalTokens: in + out}
+	} else {
+		resp.Usage.TotalTokens = in + out
+	}
+	spend := g.costs.Cost(target.Key, in, out)
+
+	span.SetAttributes(telemetry.AttrUsage(in, out)...)
+	span.SetAttributes(attribute.Float64("gateway.cost.usd", spend))
+
+	g.setResponseHeaders(w, routeName, target.Provider, target.Model, cacheState, spend, attempts)
+	g.writeJSON(w, http.StatusOK, resp)
+
+	if cacheable && cacheKey != "" {
+		if raw, err := json.Marshal(resp); err == nil {
+			if err := g.cache.Set(ctx, cacheKey, raw, g.cfg.Cache.TTL.Duration); err != nil {
+				g.log.Warn("cache write", "err", err)
+			}
+		}
+	}
+	finish(http.StatusOK, cacheState, &usage.Record{
+		Model: target.Key, Provider: target.Provider, Cache: cacheState,
+		PromptTokens: in, CompletionTokens: out, CostUSD: spend,
+	})
+}
+
+func (g *Gateway) stream(w http.ResponseWriter, ctx context.Context, req *llm.ChatRequest,
+	res *provider.Result, routeName string, target router.Target, promptTokens int,
+	finish func(int, string, *usage.Record), span trace.Span) {
+
+	defer res.Stream.Close()
+	// Cost is only known after the stream ends, so the header is left out and
+	// the amount is recorded in usage and logs instead.
+	g.setResponseHeaders(w, routeName, target.Provider, target.Model, "bypass", -1, 1)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	scanner := bufio.NewScanner(res.Stream)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	var usageOut *llm.Usage
+	var text strings.Builder
+	clientGone := false
+
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if _, err := w.Write(append(line, '\n')); err != nil {
+			clientGone = true
+			break
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if data, ok := bytes.CutPrefix(line, []byte("data: ")); ok {
+			if bytes.Equal(data, []byte("[DONE]")) {
+				continue
+			}
+			var chunk struct {
+				Usage   *llm.Usage  `json:"usage"`
+				Choices []llm.Choice `json:"choices"`
+			}
+			if json.Unmarshal(data, &chunk) == nil {
+				if chunk.Usage != nil && chunk.Usage.TotalTokens > 0 {
+					usageOut = chunk.Usage
+				}
+				for _, c := range chunk.Choices {
+					if c.Delta != nil {
+						text.WriteString(c.Delta.Text())
+					}
+				}
+			}
+		}
+	}
+
+	in, out := promptTokens, cost.EstimateTokens(text.String())
+	if usageOut != nil {
+		in, out = usageOut.PromptTokens, usageOut.CompletionTokens
+	}
+	spend := g.costs.Cost(target.Key, in, out)
+	span.SetAttributes(telemetry.AttrUsage(in, out)...)
+	span.SetAttributes(attribute.Bool("gateway.stream.client_disconnected", clientGone))
+
+	status := http.StatusOK
+	if clientGone {
+		status = 499
+	} else if err := scanner.Err(); err != nil {
+		g.log.Warn("stream read", "err", err)
+		status = http.StatusBadGateway
+	}
+	finish(status, "bypass", &usage.Record{
+		Model: target.Key, Provider: target.Provider, Cache: "bypass",
+		PromptTokens: in, CompletionTokens: out, CostUSD: spend,
+	})
+}
+
+func (g *Gateway) setResponseHeaders(w http.ResponseWriter, route, prov, model, cacheState string, spend float64, attempts int) {
+	h := w.Header()
+	h.Set("X-Gateway-Route", route)
+	h.Set("X-Gateway-Provider", prov)
+	h.Set("X-Gateway-Model", model)
+	h.Set("X-Gateway-Cache", cacheState)
+	if spend >= 0 {
+		h.Set("X-Gateway-Cost-USD", fmt.Sprintf("%.8f", spend))
+	}
+	h.Set("X-Gateway-Attempts", fmt.Sprint(attempts))
+}
+
+func (g *Gateway) cacheable(req *llm.ChatRequest) bool {
+	if !g.cfg.Cache.Enabled || req.Stream || g.cache == nil {
+		return false
+	}
+	if len(req.Tools) > 0 {
+		return false
+	}
+	if req.TemperatureOr(0) > g.cfg.Cache.MaxTemperature {
+		return false
+	}
+	return true
+}
+
+func (g *Gateway) rpm(keyName string) int {
+	for _, k := range g.cfg.Keys {
+		if k.Name == keyName {
+			return k.RateLimitRPM
+		}
+	}
+	return 0
+}
+
+func allowed(p Principal, route router.Route) bool {
+	if len(p.AllowedRoutes) == 0 {
+		return true
+	}
+	for _, want := range p.AllowedRoutes {
+		if want == "*" || want == route.Name {
+			return true
+		}
+		for _, t := range route.Targets {
+			if t.Key == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (g *Gateway) requests(ctx context.Context, route, model, prov, status string) {
+	g.tel.Requests.Add(ctx, 1, metricOpts([]attribute.KeyValue{
+		attribute.String("gateway.route", route),
+		attribute.String("gen_ai.request.model", model),
+		attribute.String("gen_ai.system", prov),
+		attribute.String("http.response.status_code", status),
+	}))
+}
+
+// metricOpts turns span attributes into a metric option.
+func metricOpts(kvs []attribute.KeyValue) metric.MeasurementOption {
+	return metric.WithAttributes(kvs...)
+}

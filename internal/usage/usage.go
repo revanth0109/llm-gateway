@@ -1,0 +1,161 @@
+// Package usage stores spend and request counts per gateway key, per day.
+package usage
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+)
+
+type Record struct {
+	Key              string    `json:"key"`
+	Route            string    `json:"route"`
+	Model            string    `json:"model"`
+	Provider         string    `json:"provider"`
+	Cache            string    `json:"cache"`
+	PromptTokens     int       `json:"prompt_tokens"`
+	CompletionTokens int       `json:"completion_tokens"`
+	CostUSD          float64   `json:"cost_usd"`
+	Status           int       `json:"status"`
+	LatencyMS        int64     `json:"latency_ms"`
+	At               time.Time `json:"at"`
+}
+
+type DayStat struct {
+	Day              string             `json:"day"`
+	Requests         int                `json:"requests"`
+	CacheHits        int                `json:"cache_hits"`
+	Errors           int                `json:"errors"`
+	PromptTokens     int                `json:"prompt_tokens"`
+	CompletionTokens int                `json:"completion_tokens"`
+	CostUSD          float64            `json:"cost_usd"`
+	CostByModel      map[string]float64 `json:"cost_by_model"`
+}
+
+type Summary struct {
+	Key        string    `json:"key"`
+	BudgetUSD  float64   `json:"budget_usd"`
+	SpentToday float64   `json:"spent_today"`
+	TotalCost  float64   `json:"total_cost_usd"`
+	Requests   int       `json:"total_requests"`
+	Days       []DayStat `json:"days"`
+	Recent     []Record  `json:"recent,omitempty"`
+}
+
+type Store interface {
+	Add(ctx context.Context, rec Record) error
+	SpentOn(ctx context.Context, key string, day time.Time) (float64, error)
+	Summary(ctx context.Context, key string, days int) (Summary, error)
+}
+
+func DayKey(t time.Time) string { return t.UTC().Format("2006-01-02") }
+
+func mergeRecord(stat *DayStat, rec Record) {
+	if stat.CostByModel == nil {
+		stat.CostByModel = map[string]float64{}
+	}
+	stat.Requests++
+	stat.PromptTokens += rec.PromptTokens
+	stat.CompletionTokens += rec.CompletionTokens
+	stat.CostUSD += rec.CostUSD
+	stat.CostByModel[rec.Model] += rec.CostUSD
+	if rec.Cache == "hit" {
+		stat.CacheHits++
+	}
+	if rec.Status >= 400 {
+		stat.Errors++
+	}
+}
+
+func sortDays(days []DayStat) {
+	sort.Slice(days, func(i, j int) bool { return days[i].Day < days[j].Day })
+}
+
+func emptyDay(day string) DayStat {
+	return DayStat{Day: day, CostByModel: map[string]float64{}}
+}
+
+// Memory keeps usage in process memory. It is the fallback when Redis is off.
+type Memory struct {
+	mu     sync.Mutex
+	days   map[string]map[string]*DayStat // key -> day -> stat
+	recent map[string][]Record
+}
+
+func NewMemory() *Memory {
+	return &Memory{days: map[string]map[string]*DayStat{}, recent: map[string][]Record{}}
+}
+
+func (m *Memory) Add(_ context.Context, rec Record) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rec.At.IsZero() {
+		rec.At = time.Now()
+	}
+	day := DayKey(rec.At)
+	if m.days[rec.Key] == nil {
+		m.days[rec.Key] = map[string]*DayStat{}
+	}
+	st, ok := m.days[rec.Key][day]
+	if !ok {
+		d := emptyDay(day)
+		st = &d
+		m.days[rec.Key][day] = st
+	}
+	mergeRecord(st, rec)
+
+	log := append(m.recent[rec.Key], rec)
+	if len(log) > 100 {
+		log = log[len(log)-100:]
+	}
+	m.recent[rec.Key] = log
+	return nil
+}
+
+func (m *Memory) SpentOn(_ context.Context, key string, day time.Time) (float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st, ok := m.days[key][DayKey(day)]; ok {
+		return st.CostUSD, nil
+	}
+	return 0, nil
+}
+
+func (m *Memory) Summary(_ context.Context, key string, days int) (Summary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if days <= 0 {
+		days = 7
+	}
+	out := Summary{Key: key, Recent: append([]Record(nil), m.recent[key]...)}
+	start := time.Now().UTC().AddDate(0, 0, -(days - 1))
+	for day, st := range m.days[key] {
+		if day < DayKey(start) {
+			continue
+		}
+		cp := *st
+		cp.CostByModel = map[string]float64{}
+		for k, v := range st.CostByModel {
+			cp.CostByModel[k] = v
+		}
+		out.Days = append(out.Days, cp)
+		out.TotalCost += st.CostUSD
+		out.Requests += st.Requests
+	}
+	sortDays(out.Days)
+	out.SpentToday = out.totalFor(DayKey(time.Now()))
+	return out, nil
+}
+
+func (s Summary) totalFor(day string) float64 {
+	for _, d := range s.Days {
+		if d.Day == day {
+			return d.CostUSD
+		}
+	}
+	return 0
+}
+
+var _ = fmt.Sprintf
