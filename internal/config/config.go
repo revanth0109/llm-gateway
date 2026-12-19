@@ -97,12 +97,16 @@ type RuleConfig struct {
 }
 
 type ProviderConfig struct {
-	Type      string            `yaml:"type"` // openai | mock
+	Type      string            `yaml:"type"` // openai | mock | bedrock
 	BaseURL   string            `yaml:"base_url"`
 	APIKey    string            `yaml:"api_key"`
 	APIKeyEnv string            `yaml:"api_key_env"`
 	Timeout   Duration          `yaml:"timeout"`
 	Headers   map[string]string `yaml:"headers"`
+
+	// Bedrock provider options. Credentials come from the standard AWS
+	// environment (env vars, shared config, SSO or an IAM role).
+	Region string `yaml:"region"`
 
 	// Mock provider options.
 	LatencyMS  int    `yaml:"latency_ms"`
@@ -235,9 +239,12 @@ func (c *Config) Validate() error {
 	}
 	for name, p := range c.Providers {
 		switch p.Type {
-		case "", "openai", "mock":
+		case "", "openai", "mock", "bedrock":
 		default:
 			add("provider %q has unknown type %q", name, p.Type)
+		}
+		if p.Type == "bedrock" && p.Region == "" {
+			add("provider %q needs region", name)
 		}
 		if p.Type == "openai" || p.Type == "" {
 			if p.BaseURL == "" {

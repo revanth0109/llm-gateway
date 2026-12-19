@@ -56,6 +56,10 @@ providers:
     base_url: http://127.0.0.1:11434/v1
     api_key: ollama
     timeout: 60s
+  bedrock:
+    type: bedrock
+    region: us-east-1        # Bedrock region; credentials come from the standard AWS chain (env vars, profile, IAM role)
+    timeout: 120s
 
 models:
   mock-small:
@@ -82,6 +86,18 @@ models:
     input_price_per_million: 0
     output_price_per_million: 0
     context_window: 32000
+  bedrock-nova-lite:
+    provider: bedrock
+    model: amazon.nova-lite-v1:0
+    input_price_per_million: 0.06
+    output_price_per_million: 0.24
+    context_window: 300000
+  bedrock-nova-pro:
+    provider: bedrock
+    model: amazon.nova-pro-v1:0
+    input_price_per_million: 0.80
+    output_price_per_million: 3.20
+    context_window: 300000
 
 routes:
   - name: fast
@@ -93,6 +109,9 @@ routes:
   - name: local
     description: Self-hosted model, no per-token cost
     models: [llama3.1-8b, mock-small]
+  - name: bedrock
+    description: AWS Bedrock models (Nova Lite with Nova Pro fallback)
+    models: [bedrock-nova-lite, bedrock-nova-pro]
 
 keys:
   - name: dev

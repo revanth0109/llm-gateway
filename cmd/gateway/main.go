@@ -87,7 +87,7 @@ func run() error {
 		log.Info("memory backend in use", "cache_max_entries", cfg.Cache.MaxEntries)
 	}
 
-	providers, err := buildProviders(cfg, log)
+	providers, err := buildProviders(ctx, cfg, log)
 	if err != nil {
 		return err
 	}
@@ -145,10 +145,20 @@ func run() error {
 	return nil
 }
 
-func buildProviders(cfg *config.Config, log *slog.Logger) (map[string]provider.Provider, error) {
+func buildProviders(ctx context.Context, cfg *config.Config, log *slog.Logger) (map[string]provider.Provider, error) {
 	out := make(map[string]provider.Provider, len(cfg.Providers))
 	for name, pc := range cfg.Providers {
 		switch pc.Type {
+		case "bedrock":
+			b, err := provider.NewBedrock(ctx, provider.BedrockConfig{
+				Name:    name,
+				Region:  pc.Region,
+				Timeout: pc.Timeout.Duration,
+			})
+			if err != nil {
+				return nil, err
+			}
+			out[name] = b
 		case "mock":
 			m := &provider.Mock{Name: name, FailStatus: pc.FailStatus, ReplyPrefix: pc.ReplyPrefix}
 			if pc.LatencyMS > 0 {
