@@ -10,6 +10,7 @@ import (
 )
 
 type Record struct {
+	RequestID        string    `json:"request_id,omitempty"`
 	Key              string    `json:"key"`
 	Route            string    `json:"route"`
 	Model            string    `json:"model"`
@@ -48,6 +49,7 @@ type Store interface {
 	Add(ctx context.Context, rec Record) error
 	SpentOn(ctx context.Context, key string, day time.Time) (float64, error)
 	Summary(ctx context.Context, key string, days int) (Summary, error)
+	Logs(ctx context.Context, key string, limit int) ([]Record, error)
 }
 
 func DayKey(t time.Time) string { return t.UTC().Format("2006-01-02") }
@@ -61,7 +63,7 @@ func mergeRecord(stat *DayStat, rec Record) {
 	stat.CompletionTokens += rec.CompletionTokens
 	stat.CostUSD += rec.CostUSD
 	stat.CostByModel[rec.Model] += rec.CostUSD
-	if rec.Cache == "hit" {
+	if rec.Cache == "hit" || rec.Cache == "semantic" {
 		stat.CacheHits++
 	}
 	if rec.Status >= 400 {
@@ -121,6 +123,30 @@ func (m *Memory) SpentOn(_ context.Context, key string, day time.Time) (float64,
 		return st.CostUSD, nil
 	}
 	return 0, nil
+}
+
+// clampLimit keeps a log limit between 1 and 100, default 50.
+func clampLimit(limit int) int {
+	if limit <= 0 {
+		return 50
+	}
+	if limit > 100 {
+		return 100
+	}
+	return limit
+}
+
+// Logs returns the newest records first, up to limit.
+func (m *Memory) Logs(_ context.Context, key string, limit int) ([]Record, error) {
+	limit = clampLimit(limit)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := m.recent[key]
+	out := make([]Record, 0, limit)
+	for i := len(src) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, src[i])
+	}
+	return out, nil
 }
 
 func (m *Memory) Summary(_ context.Context, key string, days int) (Summary, error) {

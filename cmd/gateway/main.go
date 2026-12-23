@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,15 +19,22 @@ import (
 
 	"github.com/freebuff/llm-gateway/internal/api"
 	"github.com/freebuff/llm-gateway/internal/cache"
+	"github.com/freebuff/llm-gateway/internal/cluster"
 	"github.com/freebuff/llm-gateway/internal/config"
 	"github.com/freebuff/llm-gateway/internal/gateway"
 	"github.com/freebuff/llm-gateway/internal/guardrails"
+	"github.com/freebuff/llm-gateway/internal/keystore"
+	"github.com/freebuff/llm-gateway/internal/mcp"
+	"github.com/freebuff/llm-gateway/internal/oidc"
+	"github.com/freebuff/llm-gateway/internal/plugin"
 	"github.com/freebuff/llm-gateway/internal/provider"
 	"github.com/freebuff/llm-gateway/internal/ratelimit"
 	"github.com/freebuff/llm-gateway/internal/router"
 	"github.com/freebuff/llm-gateway/internal/telemetry"
 	"github.com/freebuff/llm-gateway/internal/usage"
 )
+
+var version = "dev"
 
 func main() {
 	if err := run(); err != nil {
@@ -40,10 +48,23 @@ func run() error {
 	flag.Parse()
 
 	cfg, missing, err := config.Load(*path)
+	usedDefault := false
 	if err != nil {
-		return err
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		cfg, err = config.LocalDefault()
+		if err != nil {
+			return err
+		}
+		usedDefault = true
+		missing = nil
 	}
 	log := newLogger(cfg.Server.LogLevel)
+	if usedDefault {
+		log.Warn("config file not found, using built-in local config",
+			"path", *path, "route", "default", "auth", "off")
+	}
 	if len(missing) > 0 {
 		log.Warn("environment variables referenced by config are unset", "vars", missing)
 	}
@@ -76,10 +97,45 @@ func run() error {
 	}
 	var usageStore usage.Store = usage.NewMemory()
 	var limiter ratelimit.Limiter = ratelimit.New()
+	var keysStore keystore.Store = keystore.NewMemory()
 	if redisClient != nil {
 		usageStore = usage.NewRedis(redisClient, cfg.Redis.Prefix)
 		limiter = ratelimit.NewRedis(redisClient, cfg.Redis.Prefix)
+		keysStore = keystore.NewRedis(redisClient, cfg.Redis.Prefix)
 	}
+	var sem cache.SemanticCache
+	if cfg.Cache.SemanticEnabled {
+		if redisClient != nil {
+			sem = cache.NewRedisSemantic(redisClient, cfg.Redis.Prefix, cfg.Cache.SemanticMaxEntries)
+		} else {
+			sem = cache.NewSemantic(cfg.Cache.SemanticMaxEntries)
+		}
+	}
+	var oidcProvider *oidc.Provider
+	if cfg.OIDC.Enabled {
+		if cfg.OIDC.SessionSecret == "" {
+			log.Warn("oidc.session_secret is not set; using a random secret for this process, so sessions end on restart")
+		}
+		oidcProvider = oidc.New(oidc.Config{
+			Issuer: cfg.OIDC.Issuer, ClientID: cfg.OIDC.ClientID, ClientSecret: cfg.OIDC.ClientSecret,
+			RedirectURL: cfg.OIDC.RedirectURL, Scopes: cfg.OIDC.Scopes,
+			AllowedDomains: cfg.OIDC.AllowedDomains, AllowedEmails: cfg.OIDC.AllowedEmails,
+			AdminEmails: cfg.OIDC.AdminEmails, SessionSecret: []byte(cfg.OIDC.SessionSecret),
+			SessionTTL: cfg.OIDC.SessionTTL.Duration,
+		})
+	}
+	mcpManager := mcp.NewManager(cfg.MCP)
+	pluginRunner := plugin.New(cfg.Plugins)
+	advertise := cfg.Cluster.Advertise
+	if advertise == "" {
+		advertise = cfg.Server.Addr
+	}
+	clusterReg := cluster.New(redisClient, cfg.Redis.Prefix, cfg.Cluster.NodeID, advertise, version, cfg.Cluster.TTL.Duration)
+	clusterReg.Start(ctx)
+	defer clusterReg.Close()
+	log.Info("features",
+		"admin", cfg.Admin.Key != "", "oidc", oidcProvider != nil, "mcp", mcpManager != nil,
+		"plugins", len(pluginRunner.Names()), "cluster", cfg.Cluster.Enabled, "node", clusterReg.ID())
 	switch store.Kind() {
 	case "redis":
 		log.Info("redis backend in use", "addr", cfg.Redis.Addr, "stores", "cache, usage, rate limits")
@@ -105,6 +161,10 @@ func run() error {
 		Router:    rt,
 		Providers: providers,
 		Cache:     store,
+		Semantic:  sem,
+		Keys:      keysStore,
+		Plugins:   pluginRunner,
+		MCP:       mcpManager,
 		Guard:     guard,
 		Usage:     usageStore,
 		Limiter:   limiter,
@@ -113,8 +173,10 @@ func run() error {
 	})
 
 	srv := &http.Server{
-		Addr:              cfg.Server.Addr,
-		Handler:           api.New(gw, cfg, tel, log),
+		Addr: cfg.Server.Addr,
+		Handler: api.New(gw, cfg, tel, log, api.Services{
+			Keys: keysStore, OIDC: oidcProvider, Cluster: clusterReg, MCP: mcpManager, Plugins: pluginRunner,
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       cfg.Server.ReadTimeout.Duration,
 		WriteTimeout:      cfg.Server.WriteTimeout.Duration,
@@ -166,23 +228,69 @@ func buildProviders(ctx context.Context, cfg *config.Config, log *slog.Logger) (
 			}
 			out[name] = m
 		default:
-			key := pc.APIKey
-			if key == "" && pc.APIKeyEnv != "" {
-				key = os.Getenv(pc.APIKeyEnv)
+			var clients []provider.Provider
+			for _, key := range providerKeys(pc, log, name) {
+				switch pc.Type {
+				case "anthropic":
+					clients = append(clients, provider.NewAnthropic(provider.AnthropicConfig{
+						Name: name, BaseURL: pc.BaseURL, APIKey: key,
+						Timeout: pc.Timeout.Duration, Headers: pc.Headers,
+					}))
+				case "gemini":
+					clients = append(clients, provider.NewGemini(provider.GeminiConfig{
+						Name: name, BaseURL: pc.BaseURL, APIKey: key,
+						Timeout: pc.Timeout.Duration, Headers: pc.Headers,
+					}))
+				default:
+					clients = append(clients, provider.NewOpenAI(provider.OpenAIConfig{
+						Name:    name,
+						BaseURL: pc.BaseURL,
+						APIKey:  key,
+						Timeout: pc.Timeout.Duration,
+						Headers: pc.Headers,
+					}))
+				}
 			}
-			if key == "" {
-				log.Warn("provider has no API key; calls will fail upstream", "provider", name, "env", pc.APIKeyEnv)
-			}
-			out[name] = provider.NewOpenAI(provider.OpenAIConfig{
-				Name:    name,
-				BaseURL: pc.BaseURL,
-				APIKey:  key,
-				Timeout: pc.Timeout.Duration,
-				Headers: pc.Headers,
-			})
+			out[name] = poolOrSingle(name, clients)
 		}
 	}
 	return out, nil
+}
+
+// providerKeys collects the configured keys for a provider: api_key,
+// api_key_env, api_keys and api_key_envs. Empty values are skipped.
+func providerKeys(pc config.ProviderConfig, log *slog.Logger, name string) []string {
+	raw := append([]string{pc.APIKey}, pc.APIKeys...)
+	for _, envName := range append([]string{pc.APIKeyEnv}, pc.APIKeyEnvs...) {
+		if envName = strings.TrimSpace(envName); envName != "" {
+			raw = append(raw, os.Getenv(envName))
+		}
+	}
+	seen := map[string]bool{}
+	var keys []string
+	for _, v := range raw {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		keys = append(keys, v)
+	}
+	if len(keys) == 0 {
+		log.Warn("provider has no API key; calls will fail upstream", "provider", name)
+		return []string{""}
+	}
+	if len(keys) > 1 {
+		log.Info("provider key pool ready", "provider", name, "keys", len(keys))
+	}
+	return keys
+}
+
+func poolOrSingle(name string, clients []provider.Provider) provider.Provider {
+	if len(clients) == 1 {
+		return clients[0]
+	}
+	return provider.NewPool(name, clients...)
 }
 
 func connectRedis(ctx context.Context, cfg *config.Config, log *slog.Logger) (*redis.Client, error) {

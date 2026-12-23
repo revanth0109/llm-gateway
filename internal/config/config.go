@@ -44,6 +44,11 @@ type Config struct {
 	Models     map[string]ModelConfig    `yaml:"models"`
 	Routes     []RouteConfig             `yaml:"routes"`
 	Keys       []KeyConfig               `yaml:"keys"`
+	Admin      AdminConfig               `yaml:"admin"`
+	OIDC       OIDCConfig                `yaml:"oidc"`
+	MCP        MCPConfig                 `yaml:"mcp"`
+	Plugins    []PluginConfig            `yaml:"plugins"`
+	Cluster    ClusterConfig             `yaml:"cluster"`
 }
 
 type ServerConfig struct {
@@ -63,26 +68,29 @@ type RedisConfig struct {
 }
 
 type CacheConfig struct {
-	Enabled        bool     `yaml:"enabled"`
-	TTL            Duration `yaml:"ttl"`
-	MaxEntries     int      `yaml:"max_entries"`
-	MaxTemperature float64  `yaml:"max_temperature"`
+	Enabled            bool     `yaml:"enabled"`
+	TTL                Duration `yaml:"ttl"`
+	MaxEntries         int      `yaml:"max_entries"`
+	MaxTemperature     float64  `yaml:"max_temperature"`
+	SemanticEnabled    bool     `yaml:"semantic_enabled"`
+	SemanticThreshold  float64  `yaml:"semantic_threshold"`
+	SemanticMaxEntries int      `yaml:"semantic_max_entries"`
 }
 
 type GuardrailConfig struct {
-	Enabled              bool     `yaml:"enabled"`
-	MaxInputChars        int      `yaml:"max_input_chars"`
-	BlockPromptInjection bool     `yaml:"block_prompt_injection"`
-	PIIAction            string   `yaml:"pii_action"` // allow | redact | block
-	PIIEntities          []string `yaml:"pii_entities"`
-	RedactOutput         bool     `yaml:"redact_output"`
-	BlockedInputPatterns []string `yaml:"blocked_input_patterns"`
+	Enabled               bool     `yaml:"enabled"`
+	MaxInputChars         int      `yaml:"max_input_chars"`
+	BlockPromptInjection  bool     `yaml:"block_prompt_injection"`
+	PIIAction             string   `yaml:"pii_action"` // allow | redact | block
+	PIIEntities           []string `yaml:"pii_entities"`
+	RedactOutput          bool     `yaml:"redact_output"`
+	BlockedInputPatterns  []string `yaml:"blocked_input_patterns"`
 	BlockedOutputPatterns []string `yaml:"blocked_output_patterns"`
 }
 
 type RoutingConfig struct {
 	Default      string       `yaml:"default"`
-	Strategy     string       `yaml:"strategy"` // priority | cheapest
+	Strategy     string       `yaml:"strategy"` // priority | cheapest | weighted
 	MaxAttempts  int          `yaml:"max_attempts"`
 	RetryBackoff Duration     `yaml:"retry_backoff"`
 	Rules        []RuleConfig `yaml:"rules"`
@@ -97,43 +105,100 @@ type RuleConfig struct {
 }
 
 type ProviderConfig struct {
-	Type      string            `yaml:"type"` // openai | mock | bedrock
-	BaseURL   string            `yaml:"base_url"`
-	APIKey    string            `yaml:"api_key"`
-	APIKeyEnv string            `yaml:"api_key_env"`
-	Timeout   Duration          `yaml:"timeout"`
-	Headers   map[string]string `yaml:"headers"`
+	Type      string `yaml:"type"` // openai | mock | bedrock | anthropic | gemini
+	BaseURL   string `yaml:"base_url"`
+	APIKey    string `yaml:"api_key"`
+	APIKeyEnv string `yaml:"api_key_env"`
+	// APIKeys and APIKeyEnvs form a key pool. Requests are spread over the
+	// keys in turn, and a retryable failure moves to the next key.
+	APIKeys    []string          `yaml:"api_keys"`
+	APIKeyEnvs []string          `yaml:"api_key_envs"`
+	Timeout    Duration          `yaml:"timeout"`
+	Headers    map[string]string `yaml:"headers"`
 
 	// Bedrock provider options. Credentials come from the standard AWS
 	// environment (env vars, shared config, SSO or an IAM role).
 	Region string `yaml:"region"`
 
 	// Mock provider options.
-	LatencyMS  int    `yaml:"latency_ms"`
-	FailStatus int    `yaml:"fail_status"`
+	LatencyMS   int    `yaml:"latency_ms"`
+	FailStatus  int    `yaml:"fail_status"`
 	ReplyPrefix string `yaml:"reply_prefix"`
 }
 
 type ModelConfig struct {
-	Provider    string  `yaml:"provider"`
-	Model       string  `yaml:"model"`
-	InputPrice  float64 `yaml:"input_price_per_million"`
-	OutputPrice float64 `yaml:"output_price_per_million"`
-	ContextWindow int   `yaml:"context_window"`
+	Provider      string  `yaml:"provider"`
+	Model         string  `yaml:"model"`
+	Kind          string  `yaml:"kind"` // chat | embedding | image | audio, default chat
+	InputPrice    float64 `yaml:"input_price_per_million"`
+	OutputPrice   float64 `yaml:"output_price_per_million"`
+	ContextWindow int     `yaml:"context_window"`
+	Weight        int     `yaml:"weight"` // share in a weighted route, default 1
 }
 
 type RouteConfig struct {
 	Name        string   `yaml:"name"`
 	Description string   `yaml:"description"`
+	Strategy    string   `yaml:"strategy"` // optional: priority | cheapest | weighted
 	Models      []string `yaml:"models"`
 }
 
 type KeyConfig struct {
 	Name          string   `yaml:"name"`
 	Value         string   `yaml:"value"`
+	Team          string   `yaml:"team"`
 	BudgetUSD     float64  `yaml:"budget_usd"`
 	RateLimitRPM  int      `yaml:"rate_limit_rpm"`
 	AllowedRoutes []string `yaml:"allowed_routes"`
+}
+
+type AdminConfig struct {
+	Key    string `yaml:"key"`
+	KeyEnv string `yaml:"key_env"`
+}
+
+type OIDCConfig struct {
+	Enabled        bool     `yaml:"enabled"`
+	Issuer         string   `yaml:"issuer"`
+	ClientID       string   `yaml:"client_id"`
+	ClientSecret   string   `yaml:"client_secret"`
+	RedirectURL    string   `yaml:"redirect_url"`
+	Scopes         []string `yaml:"scopes"`
+	AllowedDomains []string `yaml:"allowed_domains"`
+	AllowedEmails  []string `yaml:"allowed_emails"`
+	AdminEmails    []string `yaml:"admin_emails"`
+	SessionSecret  string   `yaml:"session_secret"`
+	SessionTTL     Duration `yaml:"session_ttl"`
+}
+
+type MCPServerConfig struct {
+	Name    string            `yaml:"name"`
+	URL     string            `yaml:"url"`
+	Headers map[string]string `yaml:"headers"`
+	Timeout Duration          `yaml:"timeout"`
+}
+
+type MCPConfig struct {
+	Enabled       bool              `yaml:"enabled"`
+	MaxIterations int               `yaml:"max_iterations"`
+	Timeout       Duration          `yaml:"timeout"`
+	Servers       []MCPServerConfig `yaml:"servers"`
+}
+
+type PluginConfig struct {
+	Name     string            `yaml:"name"`
+	URL      string            `yaml:"url"`
+	Events   []string          `yaml:"events"` // request | response | *
+	Timeout  Duration          `yaml:"timeout"`
+	Headers  map[string]string `yaml:"headers"`
+	FailOpen bool              `yaml:"fail_open"`
+}
+
+type ClusterConfig struct {
+	Enabled   bool     `yaml:"enabled"`
+	NodeID    string   `yaml:"node_id"`
+	Advertise string   `yaml:"advertise"`
+	TTL       Duration `yaml:"ttl"`
 }
 
 func Default() *Config {
@@ -147,10 +212,13 @@ func Default() *Config {
 		},
 		Redis: RedisConfig{Prefix: "gw:", Timeout: Duration{2 * time.Second}},
 		Cache: CacheConfig{
-			Enabled:        true,
-			TTL:            Duration{10 * time.Minute},
-			MaxEntries:     2000,
-			MaxTemperature: 0.2,
+			Enabled:            true,
+			TTL:                Duration{10 * time.Minute},
+			MaxEntries:         2000,
+			MaxTemperature:     0.2,
+			SemanticEnabled:    true,
+			SemanticThreshold:  0.75,
+			SemanticMaxEntries: 500,
 		},
 		Guardrails: GuardrailConfig{
 			Enabled:       true,
@@ -166,6 +234,9 @@ func Default() *Config {
 		},
 		Providers: map[string]ProviderConfig{},
 		Models:    map[string]ModelConfig{},
+		MCP:       MCPConfig{MaxIterations: 4, Timeout: Duration{30 * time.Second}},
+		Cluster:   ClusterConfig{TTL: Duration{30 * time.Second}},
+		OIDC:      OIDCConfig{SessionTTL: Duration{24 * time.Hour}},
 	}
 }
 
@@ -216,15 +287,24 @@ func (c *Config) Validate() error {
 	if c.Cache.MaxEntries <= 0 {
 		c.Cache.MaxEntries = 2000
 	}
+	if c.Cache.SemanticThreshold <= 0 {
+		c.Cache.SemanticThreshold = 0.75
+	}
+	if c.Cache.SemanticThreshold > 1 {
+		add("cache.semantic_threshold must be between 0 and 1, got %v", c.Cache.SemanticThreshold)
+	}
+	if c.Cache.SemanticMaxEntries <= 0 {
+		c.Cache.SemanticMaxEntries = 500
+	}
 	if c.Routing.MaxAttempts <= 0 {
 		c.Routing.MaxAttempts = 2
 	}
 	switch c.Routing.Strategy {
 	case "", "priority":
 		c.Routing.Strategy = "priority"
-	case "cheapest":
+	case "cheapest", "weighted":
 	default:
-		add("routing.strategy %q is not supported (use priority or cheapest)", c.Routing.Strategy)
+		add("routing.strategy %q is not supported (use priority, cheapest or weighted)", c.Routing.Strategy)
 	}
 	switch c.Guardrails.PIIAction {
 	case "":
@@ -234,12 +314,48 @@ func (c *Config) Validate() error {
 		add("guardrails.pii_action %q is not supported (use allow, redact or block)", c.Guardrails.PIIAction)
 	}
 
+	if c.Admin.KeyEnv != "" && c.Admin.Key == "" {
+		c.Admin.Key = os.Getenv(c.Admin.KeyEnv)
+	}
+	if c.OIDC.Enabled {
+		if c.OIDC.Issuer == "" || c.OIDC.ClientID == "" || c.OIDC.RedirectURL == "" {
+			add("oidc needs issuer, client_id and redirect_url")
+		}
+		if c.OIDC.SessionTTL.Duration <= 0 {
+			c.OIDC.SessionTTL.Duration = 24 * time.Hour
+		}
+	}
+	if c.MCP.MaxIterations <= 0 {
+		c.MCP.MaxIterations = 4
+	} else if c.MCP.MaxIterations > 20 {
+		c.MCP.MaxIterations = 20
+	}
+	if c.MCP.Timeout.Duration <= 0 {
+		c.MCP.Timeout.Duration = 30 * time.Second
+	}
+	for i, s := range c.MCP.Servers {
+		if s.Name == "" || s.URL == "" {
+			add("mcp server %d needs name and url", i)
+		}
+	}
+	for i, p := range c.Plugins {
+		if p.URL == "" {
+			add("plugin %d needs url", i)
+		}
+		if p.Name == "" {
+			c.Plugins[i].Name = fmt.Sprintf("plugin-%d", i)
+		}
+	}
+	if c.Cluster.TTL.Duration <= 0 {
+		c.Cluster.TTL.Duration = 30 * time.Second
+	}
+
 	if len(c.Providers) == 0 {
 		add("at least one provider is required")
 	}
 	for name, p := range c.Providers {
 		switch p.Type {
-		case "", "openai", "mock", "bedrock":
+		case "", "openai", "mock", "bedrock", "anthropic", "gemini":
 		default:
 			add("provider %q has unknown type %q", name, p.Type)
 		}
@@ -269,9 +385,20 @@ func (c *Config) Validate() error {
 		if m.InputPrice < 0 || m.OutputPrice < 0 {
 			add("model %q has a negative price", name)
 		}
-		if m.ContextWindow <= 0 {
-			c.Models[name] = withContextWindow(m, 8192)
+		switch m.Kind {
+		case "":
+			m.Kind = "chat"
+		case "chat", "embedding", "image", "audio":
+		default:
+			add("model %q has unknown kind %q (use chat, embedding, image or audio)", name, m.Kind)
 		}
+		if m.ContextWindow <= 0 {
+			m.ContextWindow = 8192
+		}
+		if m.Weight <= 0 {
+			m.Weight = 1
+		}
+		c.Models[name] = m
 	}
 
 	if len(c.Routes) == 0 {
@@ -286,6 +413,11 @@ func (c *Config) Validate() error {
 			add("route %q is defined twice", rt.Name)
 		}
 		routeNames[rt.Name] = true
+		switch rt.Strategy {
+		case "", "priority", "cheapest", "weighted":
+		default:
+			add("route %q has unknown strategy %q (use priority, cheapest or weighted)", rt.Name, rt.Strategy)
+		}
 		if len(rt.Models) == 0 {
 			add("route %q needs at least one model", rt.Name)
 		}
@@ -332,9 +464,20 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func withContextWindow(m ModelConfig, window int) ModelConfig {
-	m.ContextWindow = window
-	return m
+// LocalDefault is a zero-config development setup: one mock provider, one
+// model, one default route and no gateway keys (authentication off).
+func LocalDefault() (*Config, error) {
+	cfg := Default()
+	cfg.Providers = map[string]ProviderConfig{"mock": {Type: "mock", ReplyPrefix: "Hello"}}
+	cfg.Models = map[string]ModelConfig{
+		"mock-small": {Provider: "mock", Model: "mock-small", InputPrice: 0.1, OutputPrice: 0.4, ContextWindow: 32000, Weight: 1},
+	}
+	cfg.Routes = []RouteConfig{{Name: "default", Description: "Built-in mock route", Models: []string{"mock-small"}}}
+	cfg.Routing.Default = "default"
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 func hasModel(models map[string]ModelConfig, name string) bool {

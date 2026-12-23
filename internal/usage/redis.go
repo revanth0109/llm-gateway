@@ -41,7 +41,7 @@ func (r *Redis) Add(ctx context.Context, rec Record) error {
 	pipe.HIncrByFloat(ctx, hash, "cost", rec.CostUSD)
 	pipe.HIncrByFloat(ctx, hash, "cost:"+rec.Model, rec.CostUSD)
 	pipe.HIncrBy(ctx, hash, "req:"+rec.Model, 1)
-	if rec.Cache == "hit" {
+	if rec.Cache == "hit" || rec.Cache == "semantic" {
 		pipe.HIncrBy(ctx, hash, "cache_hits", 1)
 	}
 	if rec.Status >= 400 {
@@ -68,6 +68,23 @@ func atoi(s string) int {
 func atof(s string) float64 {
 	v, _ := strconv.ParseFloat(s, 64)
 	return v
+}
+
+// Logs returns the newest stored records for a key.
+func (r *Redis) Logs(ctx context.Context, key string, limit int) ([]Record, error) {
+	limit = clampLimit(limit)
+	raw, err := r.client.LRange(ctx, r.logKey(key), 0, int64(limit-1)).Result()
+	if err != nil && err != redis.Nil {
+		return nil, err
+	}
+	out := make([]Record, 0, len(raw))
+	for _, item := range raw {
+		var rec Record
+		if json.Unmarshal([]byte(item), &rec) == nil {
+			out = append(out, rec)
+		}
+	}
+	return out, nil
 }
 
 func (r *Redis) SpentOn(ctx context.Context, key string, day time.Time) (float64, error) {

@@ -25,7 +25,10 @@ import (
 	"github.com/freebuff/llm-gateway/internal/config"
 	"github.com/freebuff/llm-gateway/internal/cost"
 	"github.com/freebuff/llm-gateway/internal/guardrails"
+	"github.com/freebuff/llm-gateway/internal/keystore"
 	"github.com/freebuff/llm-gateway/internal/llm"
+	"github.com/freebuff/llm-gateway/internal/mcp"
+	"github.com/freebuff/llm-gateway/internal/plugin"
 	"github.com/freebuff/llm-gateway/internal/provider"
 	"github.com/freebuff/llm-gateway/internal/ratelimit"
 	"github.com/freebuff/llm-gateway/internal/router"
@@ -38,6 +41,10 @@ type Deps struct {
 	Router    *router.Router
 	Providers map[string]provider.Provider
 	Cache     cache.Cache
+	Semantic  cache.SemanticCache
+	Keys      keystore.Store
+	Plugins   *plugin.Runner
+	MCP       *mcp.Manager
 	Guard     *guardrails.Engine
 	Usage     usage.Store
 	Limiter   ratelimit.Limiter
@@ -48,9 +55,13 @@ type Deps struct {
 type Gateway struct {
 	cfg       *config.Config
 	keys      map[string]config.KeyConfig
+	keysStore keystore.Store
 	router    *router.Router
 	providers map[string]provider.Provider
 	cache     cache.Cache
+	semantic  cache.SemanticCache
+	plugins   *plugin.Runner
+	mcp       *mcp.Manager
 	guard     *guardrails.Engine
 	costs     *cost.Calculator
 	usage     usage.Store
@@ -67,12 +78,22 @@ func New(d Deps) *Gateway {
 	if d.Limiter == nil {
 		d.Limiter = ratelimit.New()
 	}
+	if d.Keys == nil {
+		d.Keys = keystore.NewMemory()
+	}
+	if d.Semantic == nil && d.Config.Cache.SemanticEnabled && d.Cache != nil {
+		d.Semantic = cache.NewSemantic(d.Config.Cache.SemanticMaxEntries)
+	}
 	g := &Gateway{
 		cfg:       d.Config,
 		keys:      map[string]config.KeyConfig{},
+		keysStore: d.Keys,
 		router:    d.Router,
 		providers: d.Providers,
 		cache:     d.Cache,
+		semantic:  d.Semantic,
+		plugins:   d.Plugins,
+		mcp:       d.MCP,
 		guard:     d.Guard,
 		costs:     cost.New(d.Config.Models),
 		usage:     d.Usage,
@@ -89,10 +110,27 @@ func New(d Deps) *Gateway {
 
 type principalKey struct{}
 
+type requestIDKey struct{}
+
+// WithRequestID stores the HTTP request id in the context so usage records and
+// request logs can show it.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+// RequestIDFrom returns the request id stored in the context, or "".
+func RequestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
 // Principal is the authenticated gateway key of a request.
 type Principal struct {
 	Name          string
+	Team          string
 	BudgetUSD     float64
+	TeamBudgetUSD float64
+	RateLimitRPM  int
 	AllowedRoutes []string
 }
 
@@ -105,22 +143,55 @@ func PrincipalFrom(ctx context.Context) (Principal, bool) {
 	return p, ok
 }
 
-// Authenticate resolves a bearer token to a principal. An empty key set turns
-// authentication off for local use.
-func (g *Gateway) Authenticate(token string) (Principal, bool) {
-	if len(g.keys) == 0 {
-		return Principal{Name: "anonymous"}, true
-	}
+// Authenticate resolves a bearer token to a principal. Keys come from the
+// config file and from the key store. An empty key set turns authentication
+// off for local use.
+func (g *Gateway) Authenticate(ctx context.Context, token string) (Principal, bool) {
 	token = strings.TrimSpace(token)
 	token = strings.TrimPrefix(token, "Bearer ")
-	k, ok := g.keys[token]
-	if !ok {
-		return Principal{}, false
+	if token != "" {
+		if k, ok := g.keys[token]; ok {
+			return g.principal(ctx, k.Name, k.Team, k.BudgetUSD, k.RateLimitRPM, k.AllowedRoutes), true
+		}
+		if g.keysStore != nil {
+			if k, ok, err := g.keysStore.GetKey(ctx, token); err == nil && ok && !k.Disabled {
+				return g.principal(ctx, k.Name, k.Team, k.BudgetUSD, k.RateLimitRPM, k.AllowedRoutes), true
+			}
+		}
 	}
-	return Principal{Name: k.Name, BudgetUSD: k.BudgetUSD, AllowedRoutes: k.AllowedRoutes}, true
+	if !g.AuthEnabled(ctx) {
+		return Principal{Name: "anonymous"}, true
+	}
+	return Principal{}, false
 }
 
-func (g *Gateway) AuthEnabled() bool { return len(g.keys) > 0 }
+func (g *Gateway) principal(ctx context.Context, name, team string, budget float64, rpm int, routes []string) Principal {
+	p := Principal{Name: name, Team: team, BudgetUSD: budget, RateLimitRPM: rpm, AllowedRoutes: routes}
+	if team != "" && g.keysStore != nil {
+		if t, ok, err := g.keysStore.GetTeam(ctx, team); err == nil && ok {
+			p.TeamBudgetUSD = t.BudgetUSD
+			if p.RateLimitRPM == 0 {
+				p.RateLimitRPM = t.RateLimitRPM
+			}
+		}
+	}
+	return p
+}
+
+// KeyStore returns the store for virtual keys and teams.
+func (g *Gateway) KeyStore() keystore.Store { return g.keysStore }
+
+// AuthEnabled reports whether the gateway requires a key.
+func (g *Gateway) AuthEnabled(ctx context.Context) bool {
+	if len(g.keys) > 0 {
+		return true
+	}
+	if g.keysStore == nil {
+		return false
+	}
+	keys, err := g.keysStore.ListKeys(ctx)
+	return err == nil && len(keys) > 0
+}
 
 type ModelInfo struct {
 	ID          string `json:"id"`
@@ -135,6 +206,11 @@ func (g *Gateway) Models() []ModelInfo {
 		out = append(out, ModelInfo{ID: rt.Name, Object: "model", OwnedBy: "gateway", Description: rt.Description})
 	}
 	return out
+}
+
+// Logs returns the newest request records for a key.
+func (g *Gateway) Logs(ctx context.Context, key string, limit int) ([]usage.Record, error) {
+	return g.usage.Logs(ctx, key, limit)
 }
 
 // Summary returns usage for a key.
@@ -174,7 +250,7 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	principal, ok := PrincipalFrom(ctx)
 	if !ok {
-		principal, ok = g.Authenticate(r.Header.Get("Authorization"))
+		principal, ok = g.Authenticate(ctx, r.Header.Get("Authorization"))
 	}
 	if !ok {
 		g.writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication_error", "missing or invalid gateway key")
@@ -207,10 +283,25 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 			rec.Status = status
 			rec.LatencyMS = elapsed.Milliseconds()
 			rec.At = g.now()
+			rec.RequestID = RequestIDFrom(ctx)
 			rec.Key = principal.Name
 			rec.Route = routeName
-			if err := g.usage.Add(context.WithoutCancel(ctx), *rec); err != nil {
+			recordCtx := context.WithoutCancel(ctx)
+			if err := g.usage.Add(recordCtx, *rec); err != nil {
 				g.log.Warn("record usage", "err", err)
+			}
+			if principal.Team != "" {
+				teamRec := *rec
+				teamRec.Key = "team:" + principal.Team
+				teamRec.RequestID = ""
+				_ = g.usage.Add(recordCtx, teamRec)
+			}
+			if g.plugins != nil {
+				_, _ = g.plugins.Run(recordCtx, plugin.Event{
+					Event: "response", RequestID: rec.RequestID, Key: principal.Name, Route: routeName,
+					Model: rec.Model, Status: status, PromptTokens: rec.PromptTokens,
+					CompletionTokens: rec.CompletionTokens, CostUSD: rec.CostUSD,
+				})
 			}
 			g.tel.Tokens.Add(ctx, int64(rec.PromptTokens), metricOpts([]attribute.KeyValue{
 				attribute.String("gen_ai.token.type", "input"),
@@ -225,7 +316,7 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !g.limiter.Allow(ctx, principal.Name, g.rpm(principal.Name)) {
+	if !g.limiter.Allow(ctx, principal.Name, principal.RateLimitRPM) {
 		span.SetStatus(codes.Error, "rate limited")
 		w.Header().Set("Retry-After", "60")
 		g.writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "rate_limit_error", "too many requests for this gateway key")
@@ -258,18 +349,10 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Budget check before any paid work.
-	today := g.now()
-	if principal.BudgetUSD > 0 {
-		spent, err := g.usage.SpentOn(ctx, principal.Name, today)
-		if err != nil {
-			g.log.Warn("read spend", "err", err)
-		}
-		if spent >= principal.BudgetUSD {
-			g.writeError(w, http.StatusPaymentRequired, "budget_exceeded", "insufficient_quota",
-				fmt.Sprintf("daily budget of %.2f USD is used up (spent %.4f USD today)", principal.BudgetUSD, spent))
-			finish(http.StatusPaymentRequired, "bypass", nil)
-			return
-		}
+	if msg, over := g.budgetBlocked(ctx, principal); over {
+		g.writeError(w, http.StatusPaymentRequired, "budget_exceeded", "insufficient_quota", msg)
+		finish(http.StatusPaymentRequired, "bypass", nil)
+		return
 	}
 
 	input, blocked, findings := g.checkInput(&req)
@@ -286,6 +369,19 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	promptText := req.PromptText()
+	if g.plugins != nil {
+		if blocked, msg := g.plugins.Run(ctx, plugin.Event{
+			Event: "request", RequestID: RequestIDFrom(ctx), Key: principal.Name, Model: req.Model, Prompt: promptText,
+		}); blocked {
+			g.writeError(w, http.StatusForbidden, "plugin_blocked", "policy_error", msg)
+			finish(http.StatusForbidden, "bypass", nil)
+			return
+		}
+	}
+	var mcpAllowed map[string]bool
+	if g.mcp != nil && !req.Stream {
+		req.Tools, mcpAllowed = mergeMCPTools(req.Tools, g.mcp.Tools(ctx))
+	}
 	promptTokens := cost.EstimateTokens(promptText)
 	span.SetAttributes(attribute.Int("gen_ai.usage.input_tokens", promptTokens))
 
@@ -331,103 +427,263 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cacheable {
-		if raw, hit, err := g.cache.Get(ctx, cacheKey); err == nil && hit {
+		serveCached := func(kind string, raw []byte) bool {
 			var cached llm.ChatResponse
-			if json.Unmarshal(raw, &cached) == nil {
-				cacheState = "hit"
-				g.tel.CacheHits.Add(ctx, 1, metricOpts([]attribute.KeyValue{attribute.String("gateway.cache.result", "hit")}))
-				span.SetAttributes(attribute.Bool("gateway.cache.hit", true))
-				g.setResponseHeaders(w, route.Name, "cache", cached.Model, "hit", 0, 0)
-				g.writeJSON(w, http.StatusOK, &cached)
-				in, out := 0, 0
-				if cached.Usage != nil {
-					in, out = cached.Usage.PromptTokens, cached.Usage.CompletionTokens
-				}
-				rec := &usage.Record{Cache: "hit", Model: cached.Model, Provider: "cache", PromptTokens: in, CompletionTokens: out}
-				finish(http.StatusOK, cacheState, rec)
+			if json.Unmarshal(raw, &cached) != nil {
+				return false
+			}
+			cacheState = kind
+			g.tel.CacheHits.Add(ctx, 1, metricOpts([]attribute.KeyValue{attribute.String("gateway.cache.result", kind)}))
+			attrs := []attribute.KeyValue{attribute.Bool("gateway.cache.hit", true)}
+			if kind == "semantic" {
+				attrs = append(attrs, attribute.Bool("gateway.cache.semantic", true))
+			}
+			span.SetAttributes(attrs...)
+			g.setResponseHeaders(w, route.Name, "cache", cached.Model, kind, 0, 0)
+			g.writeJSON(w, http.StatusOK, &cached)
+			in, out := 0, 0
+			if cached.Usage != nil {
+				in, out = cached.Usage.PromptTokens, cached.Usage.CompletionTokens
+			}
+			rec := &usage.Record{Cache: kind, Model: cached.Model, Provider: "cache", PromptTokens: in, CompletionTokens: out}
+			finish(http.StatusOK, kind, rec)
+			return true
+		}
+		if raw, hit, err := g.cache.Get(ctx, cacheKey); err == nil && hit && serveCached("hit", raw) {
+			return
+		}
+		g.tel.CacheHits.Add(ctx, 1, metricOpts([]attribute.KeyValue{attribute.String("gateway.cache.result", "miss")}))
+		// Semantic cache: find a stored answer for a close prompt on the same model.
+		if g.semantic != nil {
+			if raw, hit := g.semantic.Lookup(req.Model, promptText, g.cfg.Cache.SemanticThreshold); hit && serveCached("semantic", raw) {
 				return
 			}
 		}
 		cacheState = "miss"
-		g.tel.CacheHits.Add(ctx, 1, metricOpts([]attribute.KeyValue{attribute.String("gateway.cache.result", "miss")}))
 	}
 
 	attempts := g.cfg.Routing.MaxAttempts
 	if attempts > len(targets) {
 		attempts = len(targets)
 	}
-	var lastErr error
-	used := 0
-	for i := 0; i < attempts; i++ {
-		target := targets[i]
-		if i > 0 && g.cfg.Routing.RetryBackoff.Duration > 0 {
-			select {
-			case <-time.After(g.cfg.Routing.RetryBackoff.Duration):
-			case <-ctx.Done():
+	extraIn, extraOut := 0, 0
+	for round := 0; ; {
+		var lastErr error
+		used := 0
+		nextRound := false
+		for i := 0; i < attempts; i++ {
+			target := targets[i]
+			if i > 0 && g.cfg.Routing.RetryBackoff.Duration > 0 {
+				select {
+				case <-time.After(g.cfg.Routing.RetryBackoff.Duration):
+				case <-ctx.Done():
+				}
 			}
-		}
-		used++
-		prov, ok := g.providers[target.Provider]
-		if !ok {
-			lastErr = &provider.Error{Provider: target.Provider, Message: "provider not configured"}
-			continue
-		}
+			used++
+			prov, ok := g.providers[target.Provider]
+			if !ok {
+				lastErr = &provider.Error{Provider: target.Provider, Message: "provider not configured"}
+				continue
+			}
 
-		pctx, pspan := g.tel.Tracer.Start(ctx, "gen_ai.provider.request",
-			trace.WithAttributes(
-				telemetry.AttrProvider(target.Provider),
-				telemetry.AttrModel(target.Model),
-				attribute.String("gateway.target", target.Key),
-				attribute.Int("gateway.attempt", i+1),
-			))
-		res, err := prov.Do(pctx, &req, target.Model)
-		if err != nil {
-			pspan.RecordError(err)
-			pspan.SetStatus(codes.Error, err.Error())
+			pctx, pspan := g.tel.Tracer.Start(ctx, "gen_ai.provider.request",
+				trace.WithAttributes(
+					telemetry.AttrProvider(target.Provider),
+					telemetry.AttrModel(target.Model),
+					attribute.String("gateway.target", target.Key),
+					attribute.Int("gateway.attempt", i+1),
+				))
+			res, err := prov.Do(pctx, &req, target.Model)
+			if err != nil {
+				pspan.RecordError(err)
+				pspan.SetStatus(codes.Error, err.Error())
+				pspan.End()
+				lastErr = err
+				var pe *provider.Error
+				if errors.As(err, &pe) && pe.Fatal() {
+					break
+				}
+				g.log.Warn("provider failed, trying next", "provider", target.Provider, "model", target.Model, "err", err)
+				continue
+			}
+
+			if res.Stream != nil {
+				pspan.SetAttributes(telemetry.AttrUsage(promptTokens, 0)...)
+				pspan.End()
+				g.stream(w, ctx, &req, res, route.Name, target, promptTokens, finish, span)
+				return
+			}
+
 			pspan.End()
-			lastErr = err
-			var pe *provider.Error
-			if errors.As(err, &pe) && pe.Fatal() {
+			if calls := mcpCalls(res, mcpAllowed); len(calls) > 0 {
+				if round >= g.mcp.MaxIterations() {
+					g.writeError(w, http.StatusBadGateway, "mcp_tool_limit", "upstream_error",
+						fmt.Sprintf("MCP tool loop reached the limit of %d rounds", g.mcp.MaxIterations()))
+					finish(http.StatusBadGateway, cacheState, &usage.Record{
+						Model: target.Key, Provider: target.Provider, PromptTokens: promptTokens + extraIn,
+					})
+					return
+				}
+				in, out := g.runMCPRound(ctx, &req, res, calls)
+				extraIn += in
+				extraOut += out
+				nextRound = true
 				break
 			}
-			g.log.Warn("provider failed, trying next", "provider", target.Provider, "model", target.Model, "err", err)
+			if extraIn > 0 || extraOut > 0 {
+				if res.Usage == nil {
+					res.Usage = &llm.Usage{}
+				}
+				res.Usage.PromptTokens += extraIn
+				res.Usage.CompletionTokens += extraOut
+				res.Usage.TotalTokens = res.Usage.PromptTokens + res.Usage.CompletionTokens
+			}
+			g.complete(w, ctx, &req, res, route.Name, target, promptTokens, cacheable, cacheKey, cacheState, used, finish, span, blockedFindings(findings))
+			return
+		}
+		if nextRound {
+			round++
 			continue
 		}
 
-		if res.Stream != nil {
-			pspan.SetAttributes(telemetry.AttrUsage(promptTokens, 0)...)
-			pspan.End()
-			g.stream(w, ctx, &req, res, route.Name, target, promptTokens, finish, span)
-			return
+		// Every attempt failed.
+		span.RecordError(lastErr)
+		span.SetStatus(codes.Error, "all providers failed")
+		status := http.StatusBadGateway
+		code := "upstream_error"
+		msg := "all upstream providers failed"
+		var pe *provider.Error
+		if errors.As(lastErr, &pe) {
+			if pe.Fatal() {
+				status = pe.Status
+				code = "upstream_rejected"
+				msg = pe.Message
+			} else if pe.Status > 0 {
+				msg = fmt.Sprintf("all upstream providers failed (last: status %d)", pe.Status)
+			}
 		}
-
-		pspan.End()
-		g.complete(w, ctx, &req, res, route.Name, target, promptTokens, cacheable, cacheKey, cacheState, used, finish, span, blockedFindings(findings))
+		if lastErr != nil && !errors.As(lastErr, &pe) {
+			msg = "all upstream providers failed: " + lastErr.Error()
+		}
+		g.writeError(w, status, code, "upstream_error", msg)
+		finish(status, cacheState, &usage.Record{Model: targets[0].Key, Provider: targets[0].Provider})
+		_ = input
 		return
 	}
+}
 
-	// Every attempt failed.
-	span.RecordError(lastErr)
-	span.SetStatus(codes.Error, "all providers failed")
-	status := http.StatusBadGateway
-	code := "upstream_error"
-	msg := "all upstream providers failed"
-	var pe *provider.Error
-	if errors.As(lastErr, &pe) {
-		if pe.Fatal() {
-			status = pe.Status
-			code = "upstream_rejected"
-			msg = pe.Message
-		} else if pe.Status > 0 {
-			msg = fmt.Sprintf("all upstream providers failed (last: status %d)", pe.Status)
+// mergeMCPTools adds the MCP tools that do not clash with client tools. It
+// returns the new tools field and the names of the tools that were added.
+func mergeMCPTools(existing json.RawMessage, tools []mcp.Tool) (json.RawMessage, map[string]bool) {
+	var list []any
+	if len(existing) > 0 && string(existing) != "null" {
+		_ = json.Unmarshal(existing, &list)
+	}
+	taken := map[string]bool{}
+	for _, item := range list {
+		obj, _ := item.(map[string]any)
+		fn, _ := obj["function"].(map[string]any)
+		if name, _ := fn["name"].(string); name != "" {
+			taken[name] = true
 		}
 	}
-	if lastErr != nil && !errors.As(lastErr, &pe) {
-		msg = "all upstream providers failed: " + lastErr.Error()
+	added := map[string]bool{}
+	for _, t := range tools {
+		if taken[t.Name] {
+			continue
+		}
+		taken[t.Name] = true
+		added[t.Name] = true
+		schema := t.InputSchema
+		if len(schema) == 0 || string(schema) == "null" {
+			schema = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
+		list = append(list, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": t.Name, "description": t.Description, "parameters": schema,
+			},
+		})
 	}
-	g.writeError(w, status, code, "upstream_error", msg)
-	finish(status, cacheState, &usage.Record{Model: targets[0].Key, Provider: targets[0].Provider})
-	_ = input
+	if len(added) == 0 {
+		return existing, nil
+	}
+	b, _ := json.Marshal(list)
+	return b, added
+}
+
+type mcpToolCall struct {
+	ID       string `json:"id"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+// mcpCalls returns the tool calls of a response when every call is an added
+// MCP tool. Client tool calls return nil, so that response goes to the client.
+func mcpCalls(res *provider.Result, allowed map[string]bool) []mcpToolCall {
+	if len(allowed) == 0 || res == nil || res.Response == nil || len(res.Response.Choices) == 0 {
+		return nil
+	}
+	msg := res.Response.Choices[0].Message
+	if msg == nil || len(msg.ToolCalls) == 0 {
+		return nil
+	}
+	var calls []mcpToolCall
+	if json.Unmarshal(msg.ToolCalls, &calls) != nil || len(calls) == 0 {
+		return nil
+	}
+	for _, c := range calls {
+		if !allowed[c.Function.Name] {
+			return nil
+		}
+	}
+	return calls
+}
+
+// runMCPRound runs the tool calls and adds the tool messages to the request.
+func (g *Gateway) runMCPRound(ctx context.Context, req *llm.ChatRequest, res *provider.Result, calls []mcpToolCall) (int, int) {
+	msg := res.Response.Choices[0].Message
+	assistant := *msg
+	if len(assistant.Content) == 0 {
+		assistant.Content = json.RawMessage("null")
+	}
+	req.Messages = append(req.Messages, assistant)
+	for _, c := range calls {
+		out, err := g.mcp.Call(ctx, c.Function.Name, json.RawMessage(c.Function.Arguments))
+		if err != nil {
+			out = "tool error: " + err.Error()
+		}
+		content, _ := json.Marshal(out)
+		req.Messages = append(req.Messages, llm.Message{Role: "tool", ToolCallID: c.ID, Name: c.Function.Name, Content: content})
+	}
+	in, out := 0, 0
+	if res.Usage != nil {
+		in, out = res.Usage.PromptTokens, res.Usage.CompletionTokens
+	}
+	return in, out
+}
+
+// budgetBlocked reports why a principal cannot spend more today.
+func (g *Gateway) budgetBlocked(ctx context.Context, p Principal) (string, bool) {
+	today := g.now()
+	if p.BudgetUSD > 0 {
+		spent, err := g.usage.SpentOn(ctx, p.Name, today)
+		if err != nil {
+			g.log.Warn("read spend", "err", err)
+		}
+		if spent >= p.BudgetUSD {
+			return fmt.Sprintf("daily budget of %.2f USD is used up (spent %.4f USD today)", p.BudgetUSD, spent), true
+		}
+	}
+	if p.Team != "" && p.TeamBudgetUSD > 0 {
+		spent, err := g.usage.SpentOn(ctx, "team:"+p.Team, today)
+		if err == nil && spent >= p.TeamBudgetUSD {
+			return fmt.Sprintf("daily team budget of %.2f USD is used up (spent %.4f USD today)", p.TeamBudgetUSD, spent), true
+		}
+	}
+	return "", false
 }
 
 // checkInput applies guardrails to every message. Returned findings are for
@@ -515,6 +771,9 @@ func (g *Gateway) complete(w http.ResponseWriter, ctx context.Context, req *llm.
 			if err := g.cache.Set(ctx, cacheKey, raw, g.cfg.Cache.TTL.Duration); err != nil {
 				g.log.Warn("cache write", "err", err)
 			}
+			if g.semantic != nil {
+				g.semantic.Store(cacheKey, req.Model, req.PromptText(), raw, g.cfg.Cache.TTL.Duration)
+			}
 		}
 	}
 	finish(http.StatusOK, cacheState, &usage.Record{
@@ -557,7 +816,7 @@ func (g *Gateway) stream(w http.ResponseWriter, ctx context.Context, req *llm.Ch
 				continue
 			}
 			var chunk struct {
-				Usage   *llm.Usage  `json:"usage"`
+				Usage   *llm.Usage   `json:"usage"`
 				Choices []llm.Choice `json:"choices"`
 			}
 			if json.Unmarshal(data, &chunk) == nil {
@@ -617,15 +876,6 @@ func (g *Gateway) cacheable(req *llm.ChatRequest) bool {
 		return false
 	}
 	return true
-}
-
-func (g *Gateway) rpm(keyName string) int {
-	for _, k := range g.cfg.Keys {
-		if k.Name == keyName {
-			return k.RateLimitRPM
-		}
-	}
-	return 0
 }
 
 func allowed(p Principal, route router.Route) bool {

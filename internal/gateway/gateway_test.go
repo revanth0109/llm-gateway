@@ -87,7 +87,7 @@ func newHarness(t *testing.T, mutate func(*config.Config)) *harness {
 		Telemetry: tel,
 		Log:       log,
 	})
-	srv := httptest.NewServer(api.New(gw, cfg, tel, log))
+	srv := httptest.NewServer(api.New(gw, cfg, tel, log, api.Services{}))
 	t.Cleanup(srv.Close)
 	return &harness{srv: srv, cfg: cfg, store: store, gw: gw}
 }
@@ -349,6 +349,138 @@ func TestUnknownModelAndBadJSON(t *testing.T) {
 		t.Fatalf("status = %d, want 400", resp2.StatusCode)
 	}
 	resp2.Body.Close()
+}
+
+func TestSemanticCacheHit(t *testing.T) {
+	h := newHarness(t, nil)
+	first := h.chat(t, testKey, map[string]any{
+		"model": "fast",
+		"messages": []map[string]any{
+			{"role": "user", "content": "What is the capital of France?"},
+		},
+	})
+	if first.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", first.StatusCode)
+	}
+	if got := first.Header.Get("X-Gateway-Cache"); got != "miss" {
+		t.Fatalf("first cache header = %q, want miss", got)
+	}
+	decode(t, first)
+
+	second := h.chat(t, testKey, map[string]any{
+		"model": "fast",
+		"messages": []map[string]any{
+			{"role": "user", "content": "Whats the capital of France?"},
+		},
+	})
+	if got := second.Header.Get("X-Gateway-Cache"); got != "semantic" {
+		t.Fatalf("second cache header = %q, want semantic", got)
+	}
+	if cost := second.Header.Get("X-Gateway-Cost-USD"); cost != "0.00000000" {
+		t.Fatalf("semantic cache hit must cost 0, header = %q", cost)
+	}
+	decode(t, second)
+}
+
+func TestLogsEndpointAndRequestID(t *testing.T) {
+	h := newHarness(t, nil)
+	raw, _ := json.Marshal(simpleBody("fast"))
+	req, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/v1/chat/completions", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	req.Header.Set("X-Request-Id", "req_test_123")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode(t, resp)
+
+	req2, _ := http.NewRequest(http.MethodGet, h.srv.URL+"/v1/logs?limit=10", nil)
+	req2.Header.Set("Authorization", "Bearer "+testKey)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("logs status = %d", resp2.StatusCode)
+	}
+	body := decode(t, resp2)
+	data, _ := body["data"].([]any)
+	if len(data) == 0 {
+		t.Fatalf("no log records: %+v", body)
+	}
+	rec, _ := data[0].(map[string]any)
+	if rec["request_id"] != "req_test_123" {
+		t.Fatalf("request_id = %v, want req_test_123", rec["request_id"])
+	}
+	if rec["route"] != "fast" || rec["status"] != float64(200) {
+		t.Fatalf("unexpected record: %+v", rec)
+	}
+}
+
+func TestOpenAIAliasAndAnthropicDropIn(t *testing.T) {
+	h := newHarness(t, nil)
+
+	// OpenAI drop-in prefix.
+	raw, _ := json.Marshal(simpleBody("fast"))
+	req, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/openai/v1/chat/completions", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("openai alias status = %d", resp.StatusCode)
+	}
+	decode(t, resp)
+
+	// Anthropic Messages drop-in, non-streaming.
+	antBody := `{"model":"fast","max_tokens":64,"system":"be brief","messages":[{"role":"user","content":"hello claude"}]}`
+	req2, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/anthropic/v1/messages", strings.NewReader(antBody))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("x-api-key", testKey)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("anthropic status = %d, body = %+v", resp2.StatusCode, decode(t, resp2))
+	}
+	out := decode(t, resp2)
+	if out["type"] != "message" || out["role"] != "assistant" || out["stop_reason"] != "end_turn" {
+		t.Fatalf("unexpected anthropic response: %+v", out)
+	}
+	content, _ := out["content"].([]any)
+	if len(content) == 0 {
+		t.Fatalf("no content blocks: %+v", out)
+	}
+	firstBlock, _ := content[0].(map[string]any)
+	if firstBlock["type"] != "text" || !strings.Contains(firstBlock["text"].(string), "pong") {
+		t.Fatalf("unexpected content block: %+v", firstBlock)
+	}
+	usage, _ := out["usage"].(map[string]any)
+	if usage["input_tokens"].(float64) <= 0 || usage["output_tokens"].(float64) <= 0 {
+		t.Fatalf("usage = %+v", usage)
+	}
+
+	// Anthropic Messages drop-in, streaming.
+	streamBody := `{"model":"fast","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hello stream claude"}]}`
+	req3, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/anthropic/v1/messages", strings.NewReader(streamBody))
+	req3.Header.Set("x-api-key", testKey)
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK {
+		t.Fatalf("anthropic stream status = %d", resp3.StatusCode)
+	}
+	rawStream, _ := io.ReadAll(resp3.Body)
+	s := string(rawStream)
+	for _, want := range []string{"event: message_start", "content_block_delta", "text_delta", "event: message_stop", "pong"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("anthropic stream missing %q: %q", want, s)
+		}
+	}
 }
 
 func TestModelsAndUsageEndpoints(t *testing.T) {

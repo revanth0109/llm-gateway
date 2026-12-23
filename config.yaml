@@ -20,6 +20,9 @@ cache:
   ttl: 10m
   max_entries: 2000
   max_temperature: 0.2     # cache only deterministic-ish requests
+  semantic_enabled: true   # also match reworded prompts by text similarity
+  semantic_threshold: 0.75 # 0..1; higher means closer prompts are needed
+  semantic_max_entries: 500
 
 guardrails:
   enabled: true
@@ -33,7 +36,7 @@ guardrails:
 
 routing:
   default: fast
-  strategy: priority        # priority | cheapest
+  strategy: priority        # priority | cheapest | weighted
   max_attempts: 2
   retry_backoff: 150ms
   rules:
@@ -60,6 +63,24 @@ providers:
     type: bedrock
     region: us-east-1        # Bedrock region; credentials come from the standard AWS chain (env vars, profile, IAM role)
     timeout: 120s
+  anthropic:
+    type: anthropic
+    api_key_env: ANTHROPIC_API_KEY
+    timeout: 120s
+  gemini:
+    type: gemini
+    api_key_env: GEMINI_API_KEY
+    timeout: 120s
+  groq:
+    type: openai
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY
+    timeout: 60s
+  openrouter:
+    type: openai
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    timeout: 120s
 
 models:
   mock-small:
@@ -68,36 +89,75 @@ models:
     input_price_per_million: 0.10
     output_price_per_million: 0.40
     context_window: 32000
+    weight: 1
   gpt-4o-mini:
     provider: openai
     model: gpt-4o-mini
     input_price_per_million: 0.15
     output_price_per_million: 0.60
     context_window: 128000
+    weight: 3
   gpt-4o:
     provider: openai
     model: gpt-4o
     input_price_per_million: 2.50
     output_price_per_million: 10.00
     context_window: 128000
+    weight: 1
   llama3.1-8b:
     provider: ollama
     model: llama3.1:8b
     input_price_per_million: 0
     output_price_per_million: 0
     context_window: 32000
+    weight: 1
   bedrock-nova-lite:
     provider: bedrock
     model: amazon.nova-lite-v1:0
     input_price_per_million: 0.06
     output_price_per_million: 0.24
     context_window: 300000
+    weight: 1
   bedrock-nova-pro:
     provider: bedrock
     model: amazon.nova-pro-v1:0
     input_price_per_million: 0.80
     output_price_per_million: 3.20
     context_window: 300000
+    weight: 1
+  claude-sonnet:
+    provider: anthropic
+    model: claude-sonnet-4-5-20250929
+    input_price_per_million: 3.00
+    output_price_per_million: 15.00
+    context_window: 200000
+    weight: 1
+  gemini-flash:
+    provider: gemini
+    model: gemini-2.5-flash
+    input_price_per_million: 0.30
+    output_price_per_million: 2.50
+    context_window: 1048576
+    weight: 1
+  # Non-chat models. Call them by name on /v1/embeddings, /v1/images/generations
+  # and /v1/audio/speech or /v1/audio/transcriptions.
+  mock-embed:
+    provider: mock
+    model: mock-embed
+    kind: embedding
+  text-embedding-3-small:
+    provider: openai
+    model: text-embedding-3-small
+    kind: embedding
+    input_price_per_million: 0.02
+  mock-image:
+    provider: mock
+    model: mock-image
+    kind: image
+  mock-audio:
+    provider: mock
+    model: mock-audio
+    kind: audio
 
 routes:
   - name: fast
@@ -112,6 +172,16 @@ routes:
   - name: bedrock
     description: AWS Bedrock models (Nova Lite with Nova Pro fallback)
     models: [bedrock-nova-lite, bedrock-nova-pro]
+  - name: anthropic
+    description: Anthropic Claude
+    models: [claude-sonnet]
+  - name: gemini
+    description: Google Gemini
+    models: [gemini-flash]
+  - name: balanced
+    description: Weighted load balance over models (strategy set per route)
+    strategy: weighted
+    models: [mock-small, gpt-4o-mini]
 
 keys:
   - name: dev
@@ -119,3 +189,49 @@ keys:
     budget_usd: 5.00        # daily budget in USD, 0 means unlimited
     rate_limit_rpm: 120
     allowed_routes: ["*"]
+
+# Admin API for virtual keys and teams. Any non-empty key turns admin on.
+# The admin key can be set here or through admin.key_env.
+admin:
+  key: "${ADMIN_KEY}"
+
+# OpenID Connect login for the console and admin API. RS256 ID tokens.
+oidc:
+  enabled: false
+  issuer: ""                        # e.g. https://accounts.example.com
+  client_id: ""
+  client_secret: "${OIDC_CLIENT_SECRET}"
+  redirect_url: ""                  # e.g. http://localhost:8080/auth/callback
+  scopes: [openid, email, profile]
+  allowed_domains: []               # empty allows every domain
+  allowed_emails: []
+  admin_emails: []                  # these users get the admin API
+  session_secret: "${SESSION_SECRET}" # signs the login cookie; empty means a random secret per process
+  session_ttl: 24h
+
+# MCP servers whose tools are added to non-streaming chat requests.
+mcp:
+  enabled: false
+  max_iterations: 4
+  timeout: 30s
+  servers: []
+  # servers:
+  #   - name: calc
+  #     url: http://127.0.0.1:9000/mcp
+  #     headers: {}
+
+# Webhook plugins. A request plugin can block; a response plugin observes.
+plugins: []
+# plugins:
+#   - name: policy
+#     url: http://127.0.0.1:9100/check
+#     events: [request, response]
+#     timeout: 5s
+#     fail_open: false
+
+# Node list shared through Redis heartbeats (GET /admin/v1/cluster).
+cluster:
+  enabled: false
+  node_id: ""
+  advertise: ""
+  ttl: 30s

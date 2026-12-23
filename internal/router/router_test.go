@@ -93,6 +93,34 @@ func TestContextWindowFilter(t *testing.T) {
 	}
 }
 
+func TestWeightedRouteRoundRobin(t *testing.T) {
+	cfg := testConfig()
+	cfg.Models["cheap"] = config.ModelConfig{Provider: "mock", Model: "cheap", InputPrice: 0.1, OutputPrice: 0.2, ContextWindow: 8000, Weight: 1}
+	cfg.Models["expensive"] = config.ModelConfig{Provider: "mock", Model: "expensive", InputPrice: 3, OutputPrice: 6, ContextWindow: 128000, Weight: 3}
+	cfg.Routes = append(cfg.Routes, config.RouteConfig{Name: "balanced", Strategy: "weighted", Models: []string{"cheap", "expensive"}})
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for i := 0; i < 4; i++ {
+		route, targets, err := r.Resolve("balanced", 10, "hi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if route.Name != "balanced" || len(targets) != 2 {
+			t.Fatalf("unexpected: %+v %v", route, targets)
+		}
+		counts[targets[0].Key]++
+	}
+	if counts["expensive"] != 3 || counts["cheap"] != 1 {
+		t.Fatalf("weighted picks = %v, want expensive 3 and cheap 1", counts)
+	}
+}
+
 func TestConcreteModelIsSingleTarget(t *testing.T) {
 	r, err := New(testConfig())
 	if err != nil {
