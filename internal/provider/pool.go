@@ -5,7 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 
-	"github.com/freebuff/llm-gateway/internal/llm"
+	"github.com/revanth0109/llm-gateway/internal/llm"
 )
 
 // Pool spreads requests over several provider clients, for example one client

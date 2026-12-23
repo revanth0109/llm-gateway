@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/freebuff/llm-gateway/internal/llm"
+	"github.com/revanth0109/llm-gateway/internal/llm"
 )
 
 // contentPart is one OpenAI-style message content part (text or image).

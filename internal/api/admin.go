@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/freebuff/llm-gateway/internal/keystore"
-	"github.com/freebuff/llm-gateway/internal/oidc"
+	"github.com/revanth0109/llm-gateway/internal/keystore"
+	"github.com/revanth0109/llm-gateway/internal/oidc"
 )
 
 func randomToken(n int) string {

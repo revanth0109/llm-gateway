@@ -3,7 +3,7 @@ package cost
 import (
 	"testing"
 
-	"github.com/freebuff/llm-gateway/internal/config"
+	"github.com/revanth0109/llm-gateway/internal/config"
 )
 
 func TestCost(t *testing.T) {

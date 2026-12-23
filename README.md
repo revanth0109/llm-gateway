@@ -40,7 +40,7 @@ it costs no tokens.
 | Drop-in endpoints | OpenAI path `/v1/...` plus `/openai/v1/...`. Anthropic Messages API at `/anthropic/v1/messages` and Gemini `generateContent` / `streamGenerateContent` at `/genai/v1beta/models/{model}:{method}` (text, images, tools, streaming), so their SDKs can point `base_url` at the gateway. |
 | More model kinds | `kind: embedding` for `/v1/embeddings`, `kind: image` for `/v1/images/generations`, `kind: audio` for `/v1/audio/speech` and `/v1/audio/transcriptions`. OpenAI-compatible providers and `mock` support these. |
 | Cluster | Nodes send heartbeats to Redis and show in `GET /admin/v1/cluster`; a single node without Redis shows itself. |
-| Logs and console | Per-key request log at `GET /v1/logs` with request ids, plus a built-in web console at `/ui` with chat test, usage, logs, key and team management, cluster, MCP, plugins and system tabs. |
+| Logs and console | Per-key request log at `GET /v1/logs` with request ids, plus a built-in web console at `/ui` with an overview dashboard, chat playground, usage charts, request logs, key and team management, cluster nodes, MCP and plugins, and system status. |
 | Observability | OTLP traces with `gen_ai.*` attributes (`gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`) and Prometheus metrics on `/metrics`. JSON access logs. |
 | Streaming | SSE pass-through. Output guardrails apply to buffered responses only. Usage is read from the final stream chunk. |
 | Zero-config start | If the `-config` file is missing, the gateway starts with a built-in mock route named `default` and authentication off. |

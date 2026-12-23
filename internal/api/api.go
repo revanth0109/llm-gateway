@@ -12,15 +12,15 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
-	"github.com/freebuff/llm-gateway/internal/cluster"
-	"github.com/freebuff/llm-gateway/internal/config"
-	"github.com/freebuff/llm-gateway/internal/gateway"
-	"github.com/freebuff/llm-gateway/internal/keystore"
-	"github.com/freebuff/llm-gateway/internal/llm"
-	"github.com/freebuff/llm-gateway/internal/mcp"
-	"github.com/freebuff/llm-gateway/internal/oidc"
-	"github.com/freebuff/llm-gateway/internal/plugin"
-	"github.com/freebuff/llm-gateway/internal/telemetry"
+	"github.com/revanth0109/llm-gateway/internal/cluster"
+	"github.com/revanth0109/llm-gateway/internal/config"
+	"github.com/revanth0109/llm-gateway/internal/gateway"
+	"github.com/revanth0109/llm-gateway/internal/keystore"
+	"github.com/revanth0109/llm-gateway/internal/llm"
+	"github.com/revanth0109/llm-gateway/internal/mcp"
+	"github.com/revanth0109/llm-gateway/internal/oidc"
+	"github.com/revanth0109/llm-gateway/internal/plugin"
+	"github.com/revanth0109/llm-gateway/internal/telemetry"
 )
 
 // Services holds the optional run-time services of the HTTP API.

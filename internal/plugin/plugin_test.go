@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/freebuff/llm-gateway/internal/config"
+	"github.com/revanth0109/llm-gateway/internal/config"
 )
 
 func TestRunnerBlocksAndAllows(t *testing.T) {

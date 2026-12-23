@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/freebuff/llm-gateway/internal/cost"
-	"github.com/freebuff/llm-gateway/internal/llm"
+	"github.com/revanth0109/llm-gateway/internal/cost"
+	"github.com/revanth0109/llm-gateway/internal/llm"
 )
 
 // Mock is a local provider for demos and tests. It echoes the last user

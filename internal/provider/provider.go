@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/freebuff/llm-gateway/internal/llm"
+	"github.com/revanth0109/llm-gateway/internal/llm"
 )
 
 // Result is either a decoded response or an open stream.

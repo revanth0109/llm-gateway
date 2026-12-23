@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/freebuff/llm-gateway/internal/llm"
+	"github.com/revanth0109/llm-gateway/internal/llm"
 )
 
 // EmbeddingRequest is the OpenAI embeddings request body.

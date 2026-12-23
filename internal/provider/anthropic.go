@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/freebuff/llm-gateway/internal/llm"
+	"github.com/revanth0109/llm-gateway/internal/llm"
 )
 
 // AnthropicConfig configures a provider that calls the Anthropic Messages API.

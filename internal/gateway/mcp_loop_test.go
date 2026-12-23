@@ -12,17 +12,17 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/freebuff/llm-gateway/internal/api"
-	"github.com/freebuff/llm-gateway/internal/cache"
-	"github.com/freebuff/llm-gateway/internal/config"
-	"github.com/freebuff/llm-gateway/internal/gateway"
-	"github.com/freebuff/llm-gateway/internal/guardrails"
-	"github.com/freebuff/llm-gateway/internal/llm"
-	"github.com/freebuff/llm-gateway/internal/mcp"
-	"github.com/freebuff/llm-gateway/internal/provider"
-	"github.com/freebuff/llm-gateway/internal/router"
-	"github.com/freebuff/llm-gateway/internal/telemetry"
-	"github.com/freebuff/llm-gateway/internal/usage"
+	"github.com/revanth0109/llm-gateway/internal/api"
+	"github.com/revanth0109/llm-gateway/internal/cache"
+	"github.com/revanth0109/llm-gateway/internal/config"
+	"github.com/revanth0109/llm-gateway/internal/gateway"
+	"github.com/revanth0109/llm-gateway/internal/guardrails"
+	"github.com/revanth0109/llm-gateway/internal/llm"
+	"github.com/revanth0109/llm-gateway/internal/mcp"
+	"github.com/revanth0109/llm-gateway/internal/provider"
+	"github.com/revanth0109/llm-gateway/internal/router"
+	"github.com/revanth0109/llm-gateway/internal/telemetry"
+	"github.com/revanth0109/llm-gateway/internal/usage"
 )
 
 type loopProvider struct {

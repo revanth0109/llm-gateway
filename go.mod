@@ -1,4 +1,4 @@
-module github.com/freebuff/llm-gateway
+module github.com/revanth0109/llm-gateway
 
 go 1.23
 

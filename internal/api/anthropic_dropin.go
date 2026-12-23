@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/freebuff/llm-gateway/internal/llm"
+	"github.com/revanth0109/llm-gateway/internal/llm"
 )
 
 // anthropicMessages is the drop-in POST /anthropic/v1/messages endpoint. It

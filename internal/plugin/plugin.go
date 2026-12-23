@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/freebuff/llm-gateway/internal/config"
+	"github.com/revanth0109/llm-gateway/internal/config"
 )
 
 // Event is the JSON body sent to each plugin.

@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/freebuff/llm-gateway/internal/config"
+	"github.com/revanth0109/llm-gateway/internal/config"
 )
 
 // Tool is one tool exposed by an MCP server.

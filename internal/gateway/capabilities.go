@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/freebuff/llm-gateway/internal/provider"
-	"github.com/freebuff/llm-gateway/internal/router"
-	"github.com/freebuff/llm-gateway/internal/usage"
+	"github.com/revanth0109/llm-gateway/internal/provider"
+	"github.com/revanth0109/llm-gateway/internal/router"
+	"github.com/revanth0109/llm-gateway/internal/usage"
 )
 
 // capabilityTarget resolves a model or route name to the first target of the

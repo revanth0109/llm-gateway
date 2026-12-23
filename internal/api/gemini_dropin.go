@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/freebuff/llm-gateway/internal/llm"
+	"github.com/revanth0109/llm-gateway/internal/llm"
 )
 
 // geminiModels handles GET /genai/v1beta/models.

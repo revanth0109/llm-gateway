@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/freebuff/llm-gateway/internal/config"
+	"github.com/revanth0109/llm-gateway/internal/config"
 )
 
 type Target struct {
