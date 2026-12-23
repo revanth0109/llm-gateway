@@ -45,13 +45,140 @@ it costs no tokens.
 | Streaming | SSE pass-through. Output guardrails apply to buffered responses only. Usage is read from the final stream chunk. |
 | Zero-config start | If the `-config` file is missing, the gateway starts with a built-in mock route named `default` and authentication off. |
 
-## Run
+## Screenshots
+
+Screenshots of the built-in console at `/ui`, captured with sample data.
+
+| Overview | Overview (dark theme) |
+| --- | --- |
+| ![Overview](docs/screenshots/overview.png) | ![Overview dark theme](docs/screenshots/overview-dark.png) |
+
+| Playground | Usage |
+| --- | --- |
+| ![Playground](docs/screenshots/playground.png) | ![Usage](docs/screenshots/usage.png) |
+
+| Logs | Keys |
+| --- | --- |
+| ![Logs](docs/screenshots/logs.png) | ![Keys](docs/screenshots/keys.png) |
+
+| Teams | Cluster and Tools |
+| --- | --- |
+| ![Teams](docs/screenshots/teams.png) | ![Cluster and Tools](docs/screenshots/cluster.png) |
+
+| System |
+| --- |
+| ![System](docs/screenshots/system.png) |
+
+## Setup
+
+### Requirements
+
+- Go 1.23 or newer.
+- Optional: Redis 7 or newer, for shared cache, usage, rate limits, virtual keys,
+  teams, semantic cache and cluster nodes.
+- Optional: Docker and Docker Compose.
+- `curl` for the examples below.
+
+The gateway does not need Redis to start. With no Redis, all state stays in
+process memory and is lost on restart.
+
+### 1. Get the code
+
+```bash
+git clone https://github.com/revanth0109/llm-gateway.git
+cd llm-gateway
+go mod download
+```
+
+### 2. Build and run
+
+```bash
+go build -o bin/gateway ./cmd/gateway
+./bin/gateway -config config.yaml
+```
+
+Or run from source:
+
+```bash
+make run
+# same as: go run ./cmd/gateway -config config.yaml
+```
+
+On Windows, run `go run ./cmd/gateway -config config.yaml` or
+`bin\gateway.exe -config config.yaml`. `make` is optional.
+
+Other Make targets: `make build`, `make test`, `make smoke`, `make tidy`, and
+`make docker`.
+
+`-config` sets the YAML config file. The default is `config.yaml`. You can also
+set the `GATEWAY_CONFIG` environment variable to change the default path. If the
+config file does not exist, the gateway starts with a small built-in mock setup
+(route `default`, authentication off) and logs a warning. Use that only for
+local tests.
+
+### 3. Set environment variables
+
+`config.yaml` expands `${VAR}` placeholders from the environment when it loads.
+The repo has a template for these values:
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env` and fill in the values you need. The gateway does not load `.env`
+by itself. Load the file into your shell before start.
+
+Bash or Git Bash:
+
+```bash
+set -a
+. ./.env
+set +a
+```
+
+PowerShell:
+
+```powershell
+Get-Content .env | Where-Object { $_ -match '^[A-Za-z_][A-Za-z0-9_]*=' } | ForEach-Object {
+  $name, $value = $_ -split '=', 2
+  [Environment]::SetEnvironmentVariable($name, $value)
+}
+```
+
+Or set variables directly for one command, for example
+`OPENAI_API_KEY=sk-... go run ./cmd/gateway -config config.yaml`.
+
+Common environment variables:
+
+| Variable | Use |
+| --- | --- |
+| `GATEWAY_CONFIG` | Config file path when `-config` is not passed. Default `config.yaml`. |
+| `GATEWAY_ADDR` | Listen address for `server.addr`, for example `127.0.0.1:8080`. Empty or unset uses `:8080`. |
+| `OPENAI_API_KEY` | OpenAI provider key. Also used by the `smart` route. |
+| `ANTHROPIC_API_KEY` | Anthropic provider key. |
+| `GEMINI_API_KEY` | Google Gemini provider key. |
+| `GROQ_API_KEY`, `OPENROUTER_API_KEY` | Keys for those OpenAI-compatible providers. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` | AWS Bedrock credentials. Any standard AWS source works (env vars, shared config, SSO, IAM role). |
+| `REDIS_ADDR`, `REDIS_PASSWORD` | Redis for shared state, for example `127.0.0.1:6379`. Leave `REDIS_ADDR` empty for in-memory mode. |
+| `ADMIN_KEY` | Admin key for `/admin/v1/...` and the console admin pages. Any non-empty value turns the Admin API on. |
+| `OIDC_CLIENT_SECRET`, `SESSION_SECRET` | OIDC sign-in settings. Used only when OIDC is enabled. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` | Optional OTLP HTTP trace export, for example `http://127.0.0.1:4318`. |
+
+If a referenced variable is unset, startup logs a warning and uses an empty
+value. A missing provider key does not stop startup, but calls to that provider
+fail. A bad config (unknown route or model reference, bad provider type, missing
+required field) stops startup and prints the list of errors.
+
+### 4. Start with the mock provider
+
+The example `config.yaml` includes a local `mock` provider and a development
+gateway key, so no API keys are needed for the first test:
 
 ```bash
 go run ./cmd/gateway -config config.yaml
 ```
 
-The example config uses the `mock` provider, so no keys are needed:
+In a second terminal, send a chat request:
 
 ```bash
 curl -sS http://127.0.0.1:8080/v1/chat/completions \
@@ -63,19 +190,16 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 The same request again returns `X-Gateway-Cache: hit` with cost 0. A close
 rewording of the prompt can return `X-Gateway-Cache: semantic` with cost 0.
 
-To use a real provider, set its key and call its route:
+Check these URLs after start:
 
-- `OPENAI_API_KEY` -> route `smart` (`gpt-4o` with `gpt-4o-mini` fallback).
-- `ANTHROPIC_API_KEY` -> route `anthropic` (`claude-sonnet`).
-- `GEMINI_API_KEY` -> route `gemini` (`gemini-flash`).
-- AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`)
-  -> route `bedrock` (`amazon.nova-lite-v1:0` with `amazon.nova-pro-v1:0`
-  fallback). The IAM principal needs `bedrock:InvokeModel` and
-  `bedrock:InvokeModelWithResponseStream`.
+- Health: http://127.0.0.1:8080/healthz
+- Model and route list: http://127.0.0.1:8080/v1/models
+- Web console: http://127.0.0.1:8080/ui
+- Prometheus metrics: http://127.0.0.1:8080/metrics
 
-For streaming add `"stream": true`.
+For streaming, add `"stream": true` to the request body.
 
-The Anthropic drop-in endpoint works with the Anthropic Messages format:
+The Anthropic drop-in endpoint uses the Anthropic Messages format:
 
 ```bash
 curl -sS http://127.0.0.1:8080/anthropic/v1/messages \
@@ -84,7 +208,55 @@ curl -sS http://127.0.0.1:8080/anthropic/v1/messages \
   -d '{"model":"fast","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}'
 ```
 
-With a local Redis (cache, usage and rate limits go to Redis):
+### 5. Use real providers
+
+Set the provider key, then call a route that uses that provider. In the example
+config:
+
+- `OPENAI_API_KEY` -> route `smart` (`gpt-4o` with `gpt-4o-mini` fallback).
+- `ANTHROPIC_API_KEY` -> route `anthropic` (`claude-sonnet`).
+- `GEMINI_API_KEY` -> route `gemini` (`gemini-flash`).
+- AWS credentials -> route `bedrock` (`amazon.nova-lite-v1:0` with
+  `amazon.nova-pro-v1:0` fallback). The IAM principal needs `bedrock:InvokeModel`
+  and `bedrock:InvokeModelWithResponseStream`.
+
+Note: route `fast` lists `mock-small` before `gpt-4o-mini`. With the default
+`priority` strategy, `fast` stays on the mock provider. Use `smart` for OpenAI,
+or reorder the `fast` model list in `config.yaml`.
+
+To add another provider, add entries to the matching top-level sections of
+`config.yaml`. This example adds an OpenAI-compatible server such as vLLM or
+Ollama:
+
+```yaml
+providers:
+  vllm:
+    type: openai
+    base_url: http://127.0.0.1:8000/v1
+    api_key: local
+    timeout: 120s
+
+models:
+  qwen:
+    provider: vllm
+    model: Qwen/Qwen2.5-7B-Instruct
+    input_price_per_million: 0
+    output_price_per_million: 0
+    context_window: 32768
+
+routes:
+  - name: local-vllm
+    models: [qwen]
+```
+
+For a key pool on one provider, set `api_keys` or `api_key_envs` on that
+provider. Requests rotate over the keys and fail over on retryable errors.
+
+### 6. Enable Redis (optional)
+
+Redis stores the cache, usage counters, rate limits, virtual keys, teams,
+semantic cache and cluster nodes, so several gateway instances share them.
+Start Redis, then set its address:
 
 ```bash
 REDIS_ADDR=127.0.0.1:6379 go run ./cmd/gateway -config config.yaml
@@ -92,16 +264,170 @@ REDIS_ADDR=127.0.0.1:6379 go run ./cmd/gateway -config config.yaml
 
 The startup log shows `redis backend in use`. To check, make one request, repeat
 it (`X-Gateway-Cache: hit`), then run `redis-cli keys 'gw:*'` to see the cache
-entry, the usage hashes and the rate limit bucket.
+entry, the usage hashes and the rate limit bucket. Change the key prefix with
+`redis.prefix` in `config.yaml`.
 
-With Docker (gateway, Redis, Jaeger):
+If Redis cannot be reached at startup, the gateway logs `redis unavailable` and
+continues with in-memory state.
+
+To list nodes that share Redis, set this in `config.yaml`:
+
+```yaml
+cluster:
+  enabled: true
+  node_id: gateway-1
+  advertise: 127.0.0.1:8080
+  ttl: 30s
+```
+
+Start each instance with its own `node_id` and `advertise` address.
+
+### 7. Enable the Admin API and console
+
+Set `ADMIN_KEY` before start. Then check the Admin API:
+
+```bash
+curl -sS http://127.0.0.1:8080/admin/v1/keys -H "Authorization: Bearer $ADMIN_KEY"
+```
+
+Create a virtual key:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/admin/v1/keys \
+  -H "Authorization: Bearer $ADMIN_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"mobile-app","budget_usd":5,"rate_limit_rpm":60}'
+```
+
+Open http://127.0.0.1:8080/ui, click **Connection**, and enter the gateway key
+(for example `sk-gw-dev-0001`) and your admin key. The browser keeps these keys
+in local storage only. The console reads and changes data through the gateway
+endpoints.
+
+### 8. Enable OIDC single sign-on (optional)
+
+Register a client in your identity provider. Set the redirect URL to the gateway
+callback, for example `http://localhost:8080/auth/callback`. Then set OIDC in
+`config.yaml` and the secrets in your environment:
+
+```yaml
+oidc:
+  enabled: true
+  issuer: https://accounts.example.com
+  client_id: llm-gateway
+  client_secret: "${OIDC_CLIENT_SECRET}"
+  redirect_url: http://localhost:8080/auth/callback
+  scopes: [openid, email, profile]
+  allowed_domains: [example.com]
+  allowed_emails: []
+  admin_emails: [you@example.com]
+  session_secret: "${SESSION_SECRET}"
+  session_ttl: 24h
+```
+
+`allowed_domains` and `allowed_emails` limit who can log in. Users in
+`admin_emails` get admin access. If `session_secret` is empty, the gateway makes
+a random secret for the process and logs a warning, so sessions end at restart.
+Start the gateway and open http://localhost:8080/auth/login. The callback is
+handled at `/auth/callback`; `/auth/me` shows the current session and
+`/auth/logout` ends it.
+
+### 9. Enable MCP tools and webhook plugins (optional)
+
+MCP servers over streamable HTTP add their tools to non-streaming chat requests:
+
+```yaml
+mcp:
+  enabled: true
+  max_iterations: 4
+  timeout: 30s
+  servers:
+    - name: calc
+      url: http://127.0.0.1:9000/mcp
+```
+
+Webhook plugins run on request and response events:
+
+```yaml
+plugins:
+  - name: policy
+    url: http://127.0.0.1:9100/check
+    events: [request, response]
+    timeout: 5s
+    fail_open: false
+```
+
+A request plugin can block a request with `allow: false`. `fail_open` picks the
+action when the webhook cannot be reached. The startup log shows enabled
+features, MCP servers and plugin count.
+
+### 10. Run with Docker (optional)
+
+Docker Compose starts the gateway, Redis and Jaeger:
 
 ```bash
 OPENAI_API_KEY=sk-... docker compose up --build
 ```
 
-Jaeger UI: http://localhost:16686. Metrics: http://localhost:8080/metrics.
-Dashboard: http://localhost:8080/ui.
+Then open:
+
+- Console: http://localhost:8080/ui
+- Jaeger UI: http://localhost:16686
+- Metrics: http://localhost:8080/metrics
+
+In the compose setup, the gateway gets `REDIS_ADDR`, the OTLP endpoint and
+`OPENAI_API_KEY` only. To use the Admin API or other providers, add those
+variables under `services.gateway.environment` in `docker-compose.yml`. For
+example:
+
+```yaml
+    environment:
+      ADMIN_KEY: ${ADMIN_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+```
+
+Then run `ADMIN_KEY=adm-local docker compose up --build`.
+
+With plain Docker, the image bakes in `config.yaml`. Mount your own file if you
+changed it:
+
+```bash
+docker build -t llm-gateway .
+docker run --rm -p 8080:8080 \
+  -e OPENAI_API_KEY=sk-... \
+  -e ADMIN_KEY=adm-local \
+  -v "$PWD/config.yaml:/config.yaml:ro" \
+  llm-gateway
+```
+
+For a small standalone binary:
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/gateway ./cmd/gateway
+```
+
+### 11. Verify and troubleshoot
+
+Run the test suite:
+
+```bash
+go test ./...
+```
+
+Common startup checks:
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `invalid config:` and a list of errors | Fix the listed fields in `config.yaml`. Check route, model and provider names. |
+| `environment variables referenced by config are unset` | Export the listed variables in the shell that starts the gateway. |
+| `no gateway keys configured: authentication is OFF` | Add a key under `keys` in `config.yaml` or use an Admin API virtual key. |
+| `provider has no API key; calls will fail upstream` | Set the provider key variable, for example `OPENAI_API_KEY`. |
+| `redis unavailable, using in-memory cache and usage store` | Check `REDIS_ADDR`, Redis is running, and the password. The gateway still runs, but state is per process. |
+| `401` from a chat request | Send a valid gateway key in `Authorization: Bearer ...`. Check the key is not disabled and is allowed on the route. |
+| `402` or `429` from a chat request | The key or team is over its daily budget (402) or rate limit (429). |
+| `401` from the console admin pages | Set the admin key in **Connection**. Start the gateway with `ADMIN_KEY` set. |
+| Requests on route `fast` only use mock | `fast` lists `mock-small` first. Use `smart` or reorder the `fast` models. |
+| OIDC login fails or sessions end at restart | Check issuer, client ID, secret and redirect URL. Set `SESSION_SECRET` to keep sessions across restarts. |
 
 ## Endpoints
 
