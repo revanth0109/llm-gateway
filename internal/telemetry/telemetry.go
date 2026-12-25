@@ -14,8 +14,8 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
 	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/sdk/resource"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	"go.opentelemetry.io/otel/trace"
@@ -29,8 +29,8 @@ type Config struct {
 }
 
 type Telemetry struct {
-	Tracer    trace.Tracer
-	Metrics   http.Handler
+	Tracer  trace.Tracer
+	Metrics http.Handler
 
 	Requests  metric.Int64Counter
 	Latency   metric.Float64Histogram

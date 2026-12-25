@@ -29,7 +29,7 @@ type BedrockConfig struct {
 	Name         string
 	Region       string
 	Timeout      time.Duration
-	BaseEndpoint string                 // optional, for local endpoints and tests
+	BaseEndpoint string                  // optional, for local endpoints and tests
 	Credentials  aws.CredentialsProvider // optional, for tests
 }
 

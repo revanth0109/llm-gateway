@@ -228,12 +228,16 @@ func (s *statusWriter) Flush() {
 	}
 }
 
+func (s *statusWriter) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}
+
 func accessLog(log *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, r)
-		if strings.HasPrefix(r.URL.Path, "/metrics") {
+		if skipAccessLog(r.URL.Path) {
 			return
 		}
 		log.Info("request",
@@ -248,6 +252,16 @@ func accessLog(log *slog.Logger, next http.Handler) http.Handler {
 			"cost_usd", w.Header().Get("X-Gateway-Cost-USD"),
 		)
 	})
+}
+
+func skipAccessLog(path string) bool {
+	if strings.HasPrefix(path, "/metrics") {
+		return true
+	}
+	if path == "/healthz" || path == "/ui" || strings.HasPrefix(path, "/ui/") {
+		return true
+	}
+	return false
 }
 
 func recoverPanic(log *slog.Logger, next http.Handler) http.Handler {

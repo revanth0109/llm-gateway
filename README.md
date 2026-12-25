@@ -512,8 +512,13 @@ at load time.
 ## Tests
 
 ```bash
+go vet ./...
+go build ./...
 go test ./...
 ```
+
+GitHub Actions runs these three commands on every push and pull request
+(`.github/workflows/ci.yml`).
 
 Covered: PII redaction and Luhn check, injection blocking, router rules, cost
 and weighted strategies, context window filtering, LRU expiry, semantic cache

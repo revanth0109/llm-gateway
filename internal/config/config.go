@@ -366,9 +366,6 @@ func (c *Config) Validate() error {
 			if p.BaseURL == "" {
 				add("provider %q needs base_url", name)
 			}
-			if p.APIKey == "" && (p.APIKeyEnv == "" || os.Getenv(p.APIKeyEnv) == "") {
-				// Not fatal: a key can be missing in local development. Warn at startup.
-			}
 		}
 	}
 

@@ -40,12 +40,12 @@ type entry struct {
 
 // Memory is a bounded LRU cache with per-entry expiry.
 type Memory struct {
-	mu      sync.Mutex
-	max     int
-	order   *list.List
-	items   map[string]*list.Element
-	hits    uint64
-	misses  uint64
+	mu     sync.Mutex
+	max    int
+	order  *list.List
+	items  map[string]*list.Element
+	hits   uint64
+	misses uint64
 }
 
 func NewMemory(max int) *Memory {

@@ -10,9 +10,9 @@ func testConfig() *config.Config {
 	cfg := config.Default()
 	cfg.Providers = map[string]config.ProviderConfig{"mock": {Type: "mock"}}
 	cfg.Models = map[string]config.ModelConfig{
-		"cheap":    {Provider: "mock", Model: "cheap", InputPrice: 0.1, OutputPrice: 0.2, ContextWindow: 8000},
+		"cheap":     {Provider: "mock", Model: "cheap", InputPrice: 0.1, OutputPrice: 0.2, ContextWindow: 8000},
 		"expensive": {Provider: "mock", Model: "expensive", InputPrice: 3, OutputPrice: 6, ContextWindow: 128000},
-		"small":    {Provider: "mock", Model: "small", InputPrice: 0.5, OutputPrice: 1, ContextWindow: 100},
+		"small":     {Provider: "mock", Model: "small", InputPrice: 0.5, OutputPrice: 1, ContextWindow: 100},
 	}
 	cfg.Routes = []config.RouteConfig{
 		{Name: "fast", Models: []string{"expensive", "cheap"}},

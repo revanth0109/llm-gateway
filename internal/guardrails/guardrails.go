@@ -35,10 +35,10 @@ type piiRule struct {
 }
 
 type Engine struct {
-	cfg       config.GuardrailConfig
-	pii       []piiRule
-	injection []*regexp.Regexp
-	blockedIn []*regexp.Regexp
+	cfg        config.GuardrailConfig
+	pii        []piiRule
+	injection  []*regexp.Regexp
+	blockedIn  []*regexp.Regexp
 	blockedOut []*regexp.Regexp
 }
 
