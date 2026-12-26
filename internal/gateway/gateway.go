@@ -52,9 +52,14 @@ type Deps struct {
 	Log       *slog.Logger
 }
 
+type configKey struct {
+	hash string
+	cfg  config.KeyConfig
+}
+
 type Gateway struct {
 	cfg       *config.Config
-	keys      map[string]config.KeyConfig
+	keys      []configKey
 	keysStore keystore.Store
 	router    *router.Router
 	providers map[string]provider.Provider
@@ -86,7 +91,7 @@ func New(d Deps) *Gateway {
 	}
 	g := &Gateway{
 		cfg:       d.Config,
-		keys:      map[string]config.KeyConfig{},
+		keys:      make([]configKey, 0, len(d.Config.Keys)),
 		keysStore: d.Keys,
 		router:    d.Router,
 		providers: d.Providers,
@@ -103,7 +108,7 @@ func New(d Deps) *Gateway {
 		now:       time.Now,
 	}
 	for _, k := range d.Config.Keys {
-		g.keys[k.Value] = k
+		g.keys = append(g.keys, configKey{hash: keystore.HashValue(k.Value), cfg: k})
 	}
 	return g
 }
@@ -150,8 +155,8 @@ func (g *Gateway) Authenticate(ctx context.Context, token string) (Principal, bo
 	token = strings.TrimSpace(token)
 	token = strings.TrimPrefix(token, "Bearer ")
 	if token != "" {
-		if k, ok := g.keys[token]; ok {
-			return g.principal(ctx, k.Name, k.Team, k.BudgetUSD, k.RateLimitRPM, k.AllowedRoutes), true
+		if k, ok := g.configKey(keystore.HashValue(token)); ok {
+			return g.principal(ctx, k.cfg.Name, k.cfg.Team, k.cfg.BudgetUSD, k.cfg.RateLimitRPM, k.cfg.AllowedRoutes), true
 		}
 		if g.keysStore != nil {
 			if k, ok, err := g.keysStore.GetKey(ctx, token); err == nil && ok && !k.Disabled {
@@ -163,6 +168,19 @@ func (g *Gateway) Authenticate(ctx context.Context, token string) (Principal, bo
 		return Principal{Name: "anonymous"}, true
 	}
 	return Principal{}, false
+}
+
+// configKey finds a configured key by its hash. It checks every entry without
+// an early exit so the compare time does not depend on which key matched.
+func (g *Gateway) configKey(hash string) (configKey, bool) {
+	var found configKey
+	ok := false
+	for _, k := range g.keys {
+		if keystore.EqualHash(k.hash, hash) {
+			found, ok = k, true
+		}
+	}
+	return found, ok
 }
 
 func (g *Gateway) principal(ctx context.Context, name, team string, budget float64, rpm int, routes []string) Principal {

@@ -19,6 +19,20 @@ func randomToken(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// keyInput accepts key fields plus an optional plain text value. The value is
+// hashed before it reaches the key store.
+type keyInput struct {
+	keystore.Key
+	Value string `json:"value,omitempty"`
+}
+
+// keyOutput returns key metadata and, only at creation or value change, the
+// plain text value once.
+type keyOutput struct {
+	keystore.Key
+	Value string `json:"value,omitempty"`
+}
+
 // isAdmin accepts the admin key or an OIDC session of an admin user.
 func (a *API) isAdmin(r *http.Request) bool {
 	if a.cfg.Admin.Key != "" {
@@ -80,18 +94,21 @@ func (a *API) adminGetKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) adminCreateKey(w http.ResponseWriter, r *http.Request) {
-	var k keystore.Key
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&k); err != nil {
+	var in keyInput
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid_request_error", "invalid JSON: "+err.Error())
 		return
 	}
+	k := in.Key
 	if k.Name == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", "name is required")
 		return
 	}
-	if k.Value == "" {
-		k.Value = "sk-gw-" + randomToken(16)
+	value := in.Value
+	if value == "" {
+		value = "sk-gw-" + randomToken(16)
 	}
+	k.ValueHash = keystore.HashValue(value)
 	if k.Team != "" {
 		if _, ok, err := a.keys.GetTeam(r.Context(), k.Team); err != nil || !ok {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", "team "+k.Team+" does not exist")
@@ -102,22 +119,26 @@ func (a *API) adminCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 		return
 	}
-	writeJSONStatus(w, http.StatusCreated, k)
+	writeJSONStatus(w, http.StatusCreated, keyOutput{Key: k, Value: value})
 }
 
 func (a *API) adminUpdateKey(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	old, found := a.findKey(r, name)
-	var k keystore.Key
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&k); err != nil {
+	var in keyInput
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid_request_error", "invalid JSON: "+err.Error())
 		return
 	}
+	k := in.Key
 	k.Name = name
-	if k.Value == "" && found {
-		k.Value = old.Value
+	k.ValueHash = ""
+	if in.Value != "" {
+		k.ValueHash = keystore.HashValue(in.Value)
+	} else if found {
+		k.ValueHash = old.ValueHash
 	}
-	if k.Value == "" {
+	if k.ValueHash == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", "value is required")
 		return
 	}
@@ -131,7 +152,7 @@ func (a *API) adminUpdateKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 		return
 	}
-	writeJSON(w, k)
+	writeJSON(w, keyOutput{Key: k, Value: in.Value})
 }
 
 func (a *API) findKey(r *http.Request, name string) (keystore.Key, bool) {

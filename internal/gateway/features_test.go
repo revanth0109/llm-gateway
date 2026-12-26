@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/revanth0109/llm-gateway/internal/config"
+	"github.com/revanth0109/llm-gateway/internal/keystore"
 )
 
 func TestAdminKeysAndTeams(t *testing.T) {
@@ -64,15 +65,22 @@ func TestAdminKeysAndTeams(t *testing.T) {
 	}
 	decode(t, chat)
 
-	// List keys shows the stored key.
+	// List keys shows metadata and the hash, never the plain text value.
 	resp = admin(http.MethodGet, "/admin/v1/keys", "")
 	listed := decode(t, resp)
 	data, _ := listed["data"].([]any)
 	if len(data) != 1 {
 		t.Fatalf("keys = %v", listed)
 	}
-	if rec, _ := data[0].(map[string]any); rec["name"] != "team-key" || rec["team"] != "eng" {
+	rec, _ := data[0].(map[string]any)
+	if rec["name"] != "team-key" || rec["team"] != "eng" {
 		t.Fatalf("stored key = %v", rec)
+	}
+	if _, ok := rec["value"]; ok {
+		t.Fatalf("listed key exposes plain text value: %v", rec)
+	}
+	if hash, _ := rec["value_hash"].(string); hash != keystore.HashValue(value) {
+		t.Fatalf("listed value_hash = %q, want %q", hash, keystore.HashValue(value))
 	}
 
 	// Delete the key; it no longer authenticates.

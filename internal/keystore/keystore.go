@@ -1,8 +1,12 @@
 // Package keystore stores virtual gateway keys and teams, in memory or Redis.
+// Keys are kept as SHA-256 hashes of their values, never as plain text.
 package keystore
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -11,10 +15,11 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Key is a virtual gateway key created at run time.
+// Key is a virtual gateway key created at run time. ValueHash holds the
+// lowercase hex SHA-256 digest of the key value.
 type Key struct {
 	Name          string   `json:"name"`
-	Value         string   `json:"value"`
+	ValueHash     string   `json:"value_hash,omitempty"`
 	Team          string   `json:"team,omitempty"`
 	BudgetUSD     float64  `json:"budget_usd,omitempty"`
 	RateLimitRPM  int      `json:"rate_limit_rpm,omitempty"`
@@ -27,6 +32,17 @@ type Team struct {
 	Name         string  `json:"name"`
 	BudgetUSD    float64 `json:"budget_usd,omitempty"`
 	RateLimitRPM int     `json:"rate_limit_rpm,omitempty"`
+}
+
+// HashValue returns the SHA-256 digest of a key value as lowercase hex.
+func HashValue(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}
+
+// EqualHash compares two digests in constant time.
+func EqualHash(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 type Store interface {
@@ -42,14 +58,13 @@ type Store interface {
 
 // Memory is a process-local store for tests and single-instance runs.
 type Memory struct {
-	mu     sync.RWMutex
-	keys   map[string]Key
-	values map[string]string
-	teams  map[string]Team
+	mu    sync.RWMutex
+	keys  map[string]Key
+	teams map[string]Team
 }
 
 func NewMemory() *Memory {
-	return &Memory{keys: map[string]Key{}, values: map[string]string{}, teams: map[string]Team{}}
+	return &Memory{keys: map[string]Key{}, teams: map[string]Team{}}
 }
 
 func (m *Memory) ListKeys(_ context.Context) ([]Key, error) {
@@ -64,37 +79,35 @@ func (m *Memory) ListKeys(_ context.Context) ([]Key, error) {
 }
 
 func (m *Memory) GetKey(_ context.Context, value string) (Key, bool, error) {
+	hash := HashValue(value)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	name, ok := m.values[value]
-	if !ok {
-		return Key{}, false, nil
+	var found Key
+	ok := false
+	// Check every key without an early exit so the time does not depend on
+	// which entry matched.
+	for _, k := range m.keys {
+		if EqualHash(k.ValueHash, hash) {
+			found, ok = k, true
+		}
 	}
-	k, ok := m.keys[name]
-	return k, ok, nil
+	return found, ok, nil
 }
 
 func (m *Memory) PutKey(_ context.Context, k Key) error {
-	if k.Name == "" || k.Value == "" {
-		return fmt.Errorf("key needs a name and a value")
+	if k.Name == "" || k.ValueHash == "" {
+		return fmt.Errorf("key needs a name and a value hash")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if old, ok := m.keys[k.Name]; ok && old.Value != k.Value {
-		delete(m.values, old.Value)
-	}
 	m.keys[k.Name] = k
-	m.values[k.Value] = k.Name
 	return nil
 }
 
 func (m *Memory) DeleteKey(_ context.Context, name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if old, ok := m.keys[name]; ok {
-		delete(m.values, old.Value)
-		delete(m.keys, name)
-	}
+	delete(m.keys, name)
 	return nil
 }
 
@@ -160,38 +173,35 @@ func (r *Redis) ListKeys(ctx context.Context) ([]Key, error) {
 }
 
 func (r *Redis) GetKey(ctx context.Context, value string) (Key, bool, error) {
-	name, err := r.client.HGet(ctx, r.prefix+"values", value).Result()
+	hash := HashValue(value)
+	name, err := r.client.HGet(ctx, r.prefix+"values", hash).Result()
 	if err == redis.Nil {
 		return Key{}, false, nil
 	}
 	if err != nil {
 		return Key{}, false, err
 	}
-	raw, err := r.client.HGet(ctx, r.prefix+"keys", name).Result()
-	if err == redis.Nil {
+	k, ok, err := r.getByName(ctx, name)
+	if err != nil || !ok {
+		return Key{}, false, err
+	}
+	if !EqualHash(k.ValueHash, hash) {
 		return Key{}, false, nil
-	}
-	if err != nil {
-		return Key{}, false, err
-	}
-	var k Key
-	if err := json.Unmarshal([]byte(raw), &k); err != nil {
-		return Key{}, false, err
 	}
 	return k, true, nil
 }
 
 func (r *Redis) PutKey(ctx context.Context, k Key) error {
-	if k.Name == "" || k.Value == "" {
-		return fmt.Errorf("key needs a name and a value")
+	if k.Name == "" || k.ValueHash == "" {
+		return fmt.Errorf("key needs a name and a value hash")
 	}
-	if old, ok, err := r.getByName(ctx, k.Name); err == nil && ok && old.Value != k.Value {
-		r.client.HDel(ctx, r.prefix+"values", old.Value)
+	if old, ok, err := r.getByName(ctx, k.Name); err == nil && ok && old.ValueHash != k.ValueHash {
+		r.client.HDel(ctx, r.prefix+"values", old.ValueHash)
 	}
 	raw, _ := json.Marshal(k)
 	pipe := r.client.TxPipeline()
 	pipe.HSet(ctx, r.prefix+"keys", k.Name, raw)
-	pipe.HSet(ctx, r.prefix+"values", k.Value, k.Name)
+	pipe.HSet(ctx, r.prefix+"values", k.ValueHash, k.Name)
 	_, err := pipe.Exec(ctx)
 	return err
 }
@@ -212,8 +222,8 @@ func (r *Redis) getByName(ctx context.Context, name string) (Key, bool, error) {
 }
 
 func (r *Redis) DeleteKey(ctx context.Context, name string) error {
-	if old, ok, err := r.getByName(ctx, name); err == nil && ok {
-		r.client.HDel(ctx, r.prefix+"values", old.Value)
+	if old, ok, err := r.getByName(ctx, name); err == nil && ok && old.ValueHash != "" {
+		r.client.HDel(ctx, r.prefix+"values", old.ValueHash)
 	}
 	return r.client.HDel(ctx, r.prefix+"keys", name).Err()
 }

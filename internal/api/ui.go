@@ -704,7 +704,7 @@ try {
           <div class="card-head">
             <div class="card-title">
               <h3>Virtual keys</h3>
-              <p>Keys stored in the active key store</p>
+              <p>Stored as SHA-256 hashes. Copy a new key at creation; it is not shown again.</p>
             </div>
             <span class="muted small" id="keys-count"></span>
           </div>
@@ -1291,7 +1291,7 @@ async function loadKeys() {
       cachedKeys[k.name] = k;
       return [
         '<code>' + esc(k.name) + '</code>',
-        '<div class="key-value"><code>' + esc(k.value) + '</code><button class="btn sm ghost" data-action="copy" data-name="' + esc(k.name) + '">Copy</button></div>',
+        '<div class="key-value"><code title="' + esc(k.value_hash || '') + '">sha256:' + esc((k.value_hash || '').slice(0, 12)) + '…</code></div>',
         esc(k.team || '—'),
         k.budget_usd ? money(k.budget_usd) : '—',
         k.rate_limit_rpm || '—',
@@ -1302,8 +1302,8 @@ async function loadKeys() {
     });
     $('keys-count').textContent = keys.length + ' key' + (keys.length === 1 ? '' : 's');
     el.className = '';
-    el.innerHTML = rows.length ? table(['Name', 'Value', 'Team', 'Daily budget', 'RPM', 'Routes', 'State', 'Actions'], rows) : '<div class="empty-state">No virtual keys yet. Create one above.</div>';
-    bindActions(el, { toggle: toggleKey, delete: deleteKey, copy: copyKey });
+    el.innerHTML = rows.length ? table(['Name', 'Fingerprint', 'Team', 'Daily budget', 'RPM', 'Routes', 'State', 'Actions'], rows) : '<div class="empty-state">No virtual keys yet. Create one above.</div>';
+    bindActions(el, { toggle: toggleKey, delete: deleteKey });
     fillTeams();
   } catch (e) {
     $('keys-count').textContent = '';
@@ -1328,9 +1328,9 @@ async function createKey() {
     return;
   }
   try {
-    await request('/admin/v1/keys', { method: 'POST', body: JSON.stringify(body) }, true);
+    const created = (await request('/admin/v1/keys', { method: 'POST', body: JSON.stringify(body) }, true)).body;
     msg.className = 'muted small text-ok';
-    msg.textContent = 'Key created.';
+    msg.textContent = 'Key created. Copy it now: ' + ((created && created.value) || body.value);
     $('k-name').value = ''; $('k-value').value = ''; $('k-budget').value = ''; $('k-rpm').value = ''; $('k-routes').value = '';
     toast('Key created');
     loadKeys();
@@ -1356,17 +1356,6 @@ async function deleteKey(name) {
     loadKeys();
   } catch (e) { toast(errorText(e)); }
 }
-async function copyKey(name) {
-  const k = cachedKeys[name];
-  if (!k) return;
-  try {
-    await navigator.clipboard.writeText(k.value);
-    toast('Key copied');
-  } catch (e) {
-    toast('Copy failed: select the key text instead');
-  }
-}
-
 async function loadTeams() {
   const el = $('teams');
   try {
