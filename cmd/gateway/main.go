@@ -101,7 +101,11 @@ func run() error {
 	if redisClient != nil {
 		usageStore = usage.NewRedis(redisClient, cfg.Redis.Prefix)
 		limiter = ratelimit.NewRedis(redisClient, cfg.Redis.Prefix)
-		keysStore = keystore.NewRedis(redisClient, cfg.Redis.Prefix)
+		redisKeys := keystore.NewRedis(redisClient, cfg.Redis.Prefix)
+		if err := redisKeys.Migrate(ctx); err != nil {
+			log.Warn("migrate virtual keys to SHA-256 hashes", "err", err)
+		}
+		keysStore = redisKeys
 	}
 	var sem cache.SemanticCache
 	if cfg.Cache.SemanticEnabled {
