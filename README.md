@@ -32,7 +32,7 @@ it costs no tokens.
 | Caching | Exact match on model, messages and sampling parameters. Optional semantic match by text similarity finds a stored answer for a close prompt on the same model. Redis when `redis.addr` is set, else a bounded in-process LRU. Only non-streaming, low-temperature requests with no tools are cached. Cache hits cost 0 USD. |
 | Guardrails | Input size limit, PII and secret detection (email, phone, SSN, card with Luhn check, API keys, private keys) with redact or block, prompt injection heuristics, output redaction and output policy patterns. Redaction happens before the cache key is computed. |
 | Cost | Price table per model in USD per million tokens. Provider usage is used when present, otherwise a ~4 characters per token estimate. Spend is kept per key, per day, per model. |
-| Governance | Gateway keys from `config.yaml` plus virtual keys and teams made at run time through `POST /admin/v1/keys` and `/admin/v1/teams` (memory, or Redis when set). Virtual key values are stored as SHA-256 hashes and compared in constant time, so plain text keys are not kept; a new key value is returned once at creation. Daily USD budgets per key and per team (402), per-key or per-team token bucket rate limits (429) and allowed routes or models (403). With Redis, limits are shared across instances. |
+| Governance | Gateway keys from `config.yaml` plus virtual keys and teams made at run time through `POST /admin/v1/keys` and `/admin/v1/teams` (memory, or Redis when set). Virtual key values are stored as SHA-256 hashes and compared in constant time, so plain text keys are not kept; a new key value is returned once at creation. Old plain text virtual keys in Redis are migrated to hashes at startup. Daily USD budgets per key and per team (402), per-key or per-team token bucket rate limits (429) and allowed routes or models (403). With Redis, limits are shared across instances. |
 | Admin API | `/admin/v1/keys`, `/admin/v1/teams`, `/admin/v1/cluster`, `/admin/v1/mcp`, `/admin/v1/plugins`. Auth is the admin key (`admin.key` or `ADMIN_KEY`) or an admin OIDC session. Keys can be disabled, updated or deleted without a restart. |
 | SSO | OIDC login (`/auth/login`, `/auth/callback`) with discovery, code exchange, RS256 ID token and JWKS check, domain or email allowlists, admin emails, and an HMAC-signed session cookie. |
 | MCP | MCP servers over streamable HTTP (`mcp.servers`). Their tools are added to non-streaming chat requests. Tool calls to MCP tools run in a loop up to `mcp.max_iterations`, and the final answer goes back to the client. |
@@ -529,9 +529,10 @@ server), the full HTTP pipeline (auth, cache hit, semantic cache hit, fallback,
 budget, rate limit, streaming, usage and logs endpoints, OpenAI alias,
 Anthropic drop-in with streaming, Gemini drop-in with streaming, embeddings,
 images and audio against the mock provider), the Admin API for keys and teams
-with stored-key auth, the Bedrock, Anthropic and Gemini providers against fake
-endpoints (request translation, text, images, tools, streaming, error status
-mapping), the provider key pool, OIDC RS256 token and session checks, the MCP
+with stored-key auth, key hash storage and Redis migration of old plain text
+keys, the Bedrock, Anthropic and Gemini providers against fake endpoints
+(request translation, text, images, tools, streaming, error status mapping),
+the provider key pool, OIDC RS256 token and session checks, the MCP
 tool list and call client, and webhook plugin decisions.
 
 ## Limits
@@ -555,5 +556,7 @@ tool list and call client, and webhook plugin decisions.
 - The Bedrock provider handles text content and function tools only. Images,
   audio, `seed`, `n` and `response_format` are not sent to Bedrock. Anthropic
   and Gemini reject audio content parts.
-- Gateway keys, admin keys and stored virtual keys are kept in plain text, in
-  the config file or in Redis.
+- Gateway keys from `config.yaml` and the admin key are kept in plain text, in
+  the config file or an environment variable. Virtual keys are stored as
+  SHA-256 hashes. Old plain text virtual key entries in Redis are migrated to
+  hashes at startup.
