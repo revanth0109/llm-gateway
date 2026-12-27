@@ -176,11 +176,13 @@ func responsesToChat(in *responsesIn) (map[string]any, error) {
 
 func responsesItemToMessage(raw json.RawMessage) (map[string]any, error) {
 	var item struct {
-		Type    string          `json:"type"`
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
-		CallID  string          `json:"call_id"`
-		Output  json.RawMessage `json:"output"`
+		Type      string          `json:"type"`
+		Role      string          `json:"role"`
+		Content   json.RawMessage `json:"content"`
+		CallID    string          `json:"call_id"`
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Output    json.RawMessage `json:"output"`
 	}
 	if err := json.Unmarshal(raw, &item); err != nil {
 		return nil, fmt.Errorf("invalid input item")
@@ -188,6 +190,26 @@ func responsesItemToMessage(raw json.RawMessage) (map[string]any, error) {
 	switch item.Type {
 	case "function_call_output":
 		return map[string]any{"role": "tool", "tool_call_id": item.CallID, "content": responsesRawText(item.Output)}, nil
+	case "function_call":
+		args := strings.TrimSpace(string(item.Arguments))
+		var s string
+		if json.Unmarshal(item.Arguments, &s) == nil {
+			args = s
+		}
+		if args == "" || args == "null" {
+			args = "{}"
+		}
+		callID := item.CallID
+		if callID == "" {
+			callID = "call_" + randomToken(8)
+		}
+		return map[string]any{
+			"role": "assistant",
+			"tool_calls": []any{map[string]any{
+				"id": callID, "type": "function",
+				"function": map[string]any{"name": item.Name, "arguments": args},
+			}},
+		}, nil
 	case "", "message":
 		role := item.Role
 		if role == "" {
@@ -226,6 +248,9 @@ func responsesContent(raw json.RawMessage) any {
 	onlyText := true
 	for _, p := range parts {
 		switch p.Type {
+		case "input_text", "output_text", "text", "":
+			texts = append(texts, p.Text)
+			rich = append(rich, map[string]any{"type": "text", "text": p.Text})
 		case "input_image":
 			onlyText = false
 			urlStr := ""
@@ -241,9 +266,6 @@ func responsesContent(raw json.RawMessage) any {
 				}
 			}
 			rich = append(rich, map[string]any{"type": "image_url", "image_url": map[string]any{"url": urlStr}})
-		default:
-			texts = append(texts, p.Text)
-			rich = append(rich, map[string]any{"type": "text", "text": p.Text})
 		}
 	}
 	if onlyText {
@@ -321,6 +343,8 @@ type responsesWriter struct {
 	tools     map[int]*respToolAcc
 	toolOrder []int
 	usage     *llm.Usage
+	streamErr string
+	errCode   string
 	finalSent bool
 }
 
@@ -399,8 +423,18 @@ func (rw *responsesWriter) handleLine(line string) {
 	var chunk struct {
 		Choices []llm.Choice `json:"choices"`
 		Usage   *llm.Usage   `json:"usage"`
+		Error   *struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
 	}
 	if json.Unmarshal([]byte(data), &chunk) != nil {
+		return
+	}
+	if chunk.Error != nil && chunk.Error.Message != "" {
+		// A gateway error event (for example output_blocked) fails the response.
+		rw.streamErr = chunk.Error.Message
+		rw.errCode = chunk.Error.Code
 		return
 	}
 	if chunk.Usage != nil && chunk.Usage.TotalTokens > 0 {
@@ -517,6 +551,12 @@ func (rw *responsesWriter) finalizeStream() {
 		rw.emit("response.output_item.done", map[string]any{"output_index": rw.outputIdx, "item": item})
 		output = append(output, item)
 		rw.outputIdx++
+	}
+	if rw.streamErr != "" {
+		failed := rw.responseObject("failed", output, rw.usageMap())
+		failed["error"] = map[string]any{"code": rw.errCode, "message": rw.streamErr}
+		rw.emit("response.failed", map[string]any{"response": failed})
+		return
 	}
 	rw.emit("response.completed", map[string]any{
 		"response": rw.responseObject("completed", output, rw.usageMap()),

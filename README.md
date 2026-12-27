@@ -590,8 +590,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
 
 - Semantic caching uses character-trigram similarity by default. With
   `cache.semantic_model` set, it compares embedding vectors by cosine
-  similarity. An embedding call adds latency to each cacheable request, and an
-  embedding failure skips the semantic lookup for that request.
+  similarity. An embedding call adds latency to each cacheable request. If the
+  embedding call fails, the lookup falls back to text similarity.
 - Without Redis, keys, teams, rate limits, cluster nodes and semantic cache
   entries are per process. Set `redis.addr` (or `REDIS_ADDR`) to share them.
 - MCP tool calls run only for non-streaming chat requests. Streaming requests
@@ -612,8 +612,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
 - The Responses API supports text, images, instructions, function tools and
   streaming. It does not store responses on the server, so
   `previous_response_id`, built-in tools and file inputs are not supported.
-- Config reload does not change the listen address, Redis, OIDC or cluster
-  settings. Restart the gateway for those.
+- Config reload does not change `server` (listen address, timeouts, log level),
+  `redis`, `oidc` or `cluster` settings. Restart the gateway for those.
 - The Bedrock provider handles text content and function tools only. Images,
   audio, `seed`, `n` and `response_format` are not sent to Bedrock. Anthropic
   and Gemini reject audio content parts.

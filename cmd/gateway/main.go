@@ -170,14 +170,17 @@ func run() error {
 		if err != nil {
 			return nil, 0, err
 		}
-		semantic := sem
-		if semantic == nil && c.Cache.SemanticEnabled {
-			if redisClient != nil {
-				semantic = cache.NewRedisSemantic(redisClient, c.Redis.Prefix, c.Cache.SemanticMaxEntries)
-			} else {
-				semantic = cache.NewSemantic(c.Cache.SemanticMaxEntries)
+		var semantic cache.SemanticCache
+		if c.Cache.SemanticEnabled {
+			semantic = sem
+			if semantic == nil {
+				if redisClient != nil {
+					semantic = cache.NewRedisSemantic(redisClient, c.Redis.Prefix, c.Cache.SemanticMaxEntries)
+				} else {
+					semantic = cache.NewSemantic(c.Cache.SemanticMaxEntries)
+				}
+				sem = semantic
 			}
-			sem = semantic
 		}
 		mcpManager := mcp.NewManager(c.MCP)
 		pluginRunner := plugin.New(c.Plugins)
@@ -207,15 +210,11 @@ func run() error {
 	reload = func() error {
 		reloadMu.Lock()
 		defer reloadMu.Unlock()
+		// A reload needs a valid config file. Never fall back to the open
+		// local default here; keep the running config instead.
 		c, _, err := config.Load(configPath)
 		if err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-			c, err = config.LocalDefault()
-			if err != nil {
-				return err
-			}
+			return err
 		}
 		if c.Server.Addr != cfg.Server.Addr {
 			log.Warn("server.addr change needs a restart; keeping the current listen address", "old", cfg.Server.Addr, "new", c.Server.Addr)

@@ -373,13 +373,8 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	input, blocked, findings := g.checkInput(&req)
-	for _, f := range findings {
-		g.tel.Guardrail.Add(ctx, int64(f.Count), metricOpts([]attribute.KeyValue{
-			attribute.String("gateway.guardrail.stage", "input"),
-			attribute.String("gateway.guardrail.type", f.Type),
-		}))
-	}
+	blocked, findings := g.checkInput(&req)
+	g.recordFindings(ctx, "input", findings)
 	if blocked != "" {
 		span.SetStatus(codes.Error, "guardrail blocked input")
 		g.writeError(w, http.StatusBadRequest, "guardrail_violation", "invalid_request_error", blocked)
@@ -422,6 +417,7 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	cacheable := g.cacheable(&req)
 	cacheState := "bypass"
 	var cacheKey string
+	var semanticVec []float32
 	if cacheable {
 		cacheKey, err = cache.Key(struct {
 			Version   int             `json:"v"`
@@ -472,17 +468,26 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		g.tel.CacheHits.Add(ctx, 1, metricOpts([]attribute.KeyValue{attribute.String("gateway.cache.result", "miss")}))
 		// Semantic cache: find a stored answer for a close prompt on the same model.
+		// With cache.semantic_model set, compare embedding vectors and fall back
+		// to text similarity when the embedding call fails. The vector is reused
+		// when the answer is stored, so each request embeds its prompt once.
 		if g.semantic != nil {
+			useVector := false
 			if g.cfg.Cache.SemanticModel != "" {
 				if vec, ok := g.promptVector(ctx, promptText); ok {
+					semanticVec = vec
+					useVector = true
 					if vc, ok := g.semantic.(cache.VectorCache); ok {
 						if raw, hit := vc.LookupVector(req.Model, vec, g.cfg.Cache.SemanticThreshold); hit && serveCached("semantic", raw) {
 							return
 						}
 					}
 				}
-			} else if raw, hit := g.semantic.Lookup(req.Model, promptText, g.cfg.Cache.SemanticThreshold); hit && serveCached("semantic", raw) {
-				return
+			}
+			if !useVector {
+				if raw, hit := g.semantic.Lookup(req.Model, promptText, g.cfg.Cache.SemanticThreshold); hit && serveCached("semantic", raw) {
+					return
+				}
 			}
 		}
 		cacheState = "miss"
@@ -564,7 +569,7 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 				res.Usage.CompletionTokens += extraOut
 				res.Usage.TotalTokens = res.Usage.PromptTokens + res.Usage.CompletionTokens
 			}
-			g.complete(w, ctx, &req, res, route.Name, target, promptTokens, cacheable, cacheKey, cacheState, used, finish, span, blockedFindings(findings))
+			g.complete(w, ctx, &req, res, route.Name, target, promptTokens, cacheable, cacheKey, cacheState, semanticVec, used, finish, span)
 			return
 		}
 		if nextRound {
@@ -593,7 +598,6 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		g.writeError(w, status, code, "upstream_error", msg)
 		finish(status, cacheState, &usage.Record{Model: targets[0].Key, Provider: targets[0].Provider})
-		_ = input
 		return
 	}
 }
@@ -714,9 +718,9 @@ func (g *Gateway) budgetBlocked(ctx context.Context, p Principal) (string, bool)
 
 // checkInput applies guardrails to every message. Returned findings are for
 // metrics; blocked is non-empty when the request must stop.
-func (g *Gateway) checkInput(req *llm.ChatRequest) (string, string, []guardrails.Finding) {
+func (g *Gateway) checkInput(req *llm.ChatRequest) (string, []guardrails.Finding) {
 	if g.guard == nil {
-		return req.PromptText(), "", nil
+		return "", nil
 	}
 	var findings []guardrails.Finding
 	blocked := ""
@@ -736,14 +740,13 @@ func (g *Gateway) checkInput(req *llm.ChatRequest) (string, string, []guardrails
 			m.Content, _ = json.Marshal(res.Text)
 		}
 	}
-	return req.PromptText(), blocked, findings
+	return blocked, findings
 }
-
-func blockedFindings(f []guardrails.Finding) []guardrails.Finding { return f }
 
 func (g *Gateway) complete(w http.ResponseWriter, ctx context.Context, req *llm.ChatRequest,
 	res *provider.Result, routeName string, target router.Target, promptTokens int,
-	cacheable bool, cacheKey, cacheState string, attempts int, finish func(int, string, *usage.Record), span trace.Span, _ []guardrails.Finding) {
+	cacheable bool, cacheKey, cacheState string, semanticVec []float32, attempts int,
+	finish func(int, string, *usage.Record), span trace.Span) {
 
 	resp := res.Response
 	if resp == nil {
@@ -755,12 +758,7 @@ func (g *Gateway) complete(w http.ResponseWriter, ctx context.Context, req *llm.
 	if g.guard != nil {
 		text := resp.Text()
 		out := g.guard.InspectOutput(text)
-		for _, f := range out.Findings {
-			g.tel.Guardrail.Add(ctx, int64(f.Count), metricOpts([]attribute.KeyValue{
-				attribute.String("gateway.guardrail.stage", "output"),
-				attribute.String("gateway.guardrail.type", f.Type),
-			}))
-		}
+		g.recordFindings(ctx, "output", out.Findings)
 		if out.Blocked {
 			span.SetStatus(codes.Error, "guardrail blocked output")
 			g.writeError(w, http.StatusBadGateway, "output_blocked", "guardrail_error", "the model response was blocked by an output policy")
@@ -798,11 +796,9 @@ func (g *Gateway) complete(w http.ResponseWriter, ctx context.Context, req *llm.
 				g.log.Warn("cache write", "err", err)
 			}
 			if g.semantic != nil {
-				if g.cfg.Cache.SemanticModel != "" {
-					if vec, ok := g.promptVector(ctx, req.PromptText()); ok {
-						if vc, ok := g.semantic.(cache.VectorCache); ok {
-							vc.StoreVector(cacheKey, req.Model, vec, raw, g.cfg.Cache.TTL.Duration)
-						}
+				if len(semanticVec) > 0 {
+					if vc, ok := g.semantic.(cache.VectorCache); ok {
+						vc.StoreVector(cacheKey, req.Model, semanticVec, raw, g.cfg.Cache.TTL.Duration)
 					}
 				} else {
 					g.semantic.Store(cacheKey, req.Model, req.PromptText(), raw, g.cfg.Cache.TTL.Duration)
