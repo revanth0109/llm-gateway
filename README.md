@@ -299,6 +299,16 @@ curl -sS -X POST http://127.0.0.1:8080/admin/v1/keys \
   -d '{"name":"mobile-app","budget_usd":5,"rate_limit_rpm":60}'
 ```
 
+The response has `value` (the new key) once, and `value_hash` (its SHA-256 hex).
+`GET /admin/v1/keys` returns `value_hash` only. To set a key value yourself,
+send `"value"` in the body; it is hashed before it is stored.
+
+In Redis, virtual keys use two hashes: `gw:keystore:keys` (name -> key JSON
+with `value_hash`) and `gw:keystore:values` (value hash -> name). At startup,
+old plain text entries are rewritten with hashes and the plain text fields are
+removed. To check, run `redis-cli hgetall gw:keystore:values`. Each field must
+be a 64-character SHA-256 hex string.
+
 Open http://127.0.0.1:8080/ui, click **Connection**, and enter the gateway key
 (for example `sk-gw-dev-0001`) and your admin key. The browser keeps these keys
 in local storage only. The console reads and changes data through the gateway
@@ -534,6 +544,9 @@ keys, the Bedrock, Anthropic and Gemini providers against fake endpoints
 (request translation, text, images, tools, streaming, error status mapping),
 the provider key pool, OIDC RS256 token and session checks, the MCP
 tool list and call client, and webhook plugin decisions.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
+[SECURITY.md](SECURITY.md) for how to report a security problem.
 
 ## Limits
 
