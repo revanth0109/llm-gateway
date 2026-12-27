@@ -12,12 +12,15 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"github.com/revanth0109/llm-gateway/internal/api"
+	"github.com/revanth0109/llm-gateway/internal/audit"
 	"github.com/revanth0109/llm-gateway/internal/cache"
 	"github.com/revanth0109/llm-gateway/internal/cluster"
 	"github.com/revanth0109/llm-gateway/internal/config"
@@ -98,9 +101,11 @@ func run() error {
 	var usageStore usage.Store = usage.NewMemory()
 	var limiter ratelimit.Limiter = ratelimit.New()
 	var keysStore keystore.Store = keystore.NewMemory()
+	var auditStore audit.Store = audit.NewMemory()
 	if redisClient != nil {
 		usageStore = usage.NewRedis(redisClient, cfg.Redis.Prefix)
 		limiter = ratelimit.NewRedis(redisClient, cfg.Redis.Prefix)
+		auditStore = audit.NewRedis(redisClient, cfg.Redis.Prefix)
 		redisKeys := keystore.NewRedis(redisClient, cfg.Redis.Prefix)
 		if err := redisKeys.Migrate(ctx); err != nil {
 			log.Warn("migrate virtual keys to SHA-256 hashes", "err", err)
@@ -128,8 +133,6 @@ func run() error {
 			SessionTTL: cfg.OIDC.SessionTTL.Duration,
 		})
 	}
-	mcpManager := mcp.NewManager(cfg.MCP)
-	pluginRunner := plugin.New(cfg.Plugins)
 	advertise := cfg.Cluster.Advertise
 	if advertise == "" {
 		advertise = cfg.Server.Addr
@@ -138,8 +141,8 @@ func run() error {
 	clusterReg.Start(ctx)
 	defer clusterReg.Close()
 	log.Info("features",
-		"admin", cfg.Admin.Key != "", "oidc", oidcProvider != nil, "mcp", mcpManager != nil,
-		"plugins", len(pluginRunner.Names()), "cluster", cfg.Cluster.Enabled, "node", clusterReg.ID())
+		"admin", cfg.Admin.Key != "", "oidc", oidcProvider != nil, "mcp", cfg.MCP.Enabled,
+		"plugins", len(cfg.Plugins), "cluster", cfg.Cluster.Enabled, "node", clusterReg.ID())
 	switch store.Kind() {
 	case "redis":
 		log.Info("redis backend in use", "addr", cfg.Redis.Addr, "stores", "cache, usage, rate limits")
@@ -147,40 +150,122 @@ func run() error {
 		log.Info("memory backend in use", "cache_max_entries", cfg.Cache.MaxEntries)
 	}
 
-	providers, err := buildProviders(ctx, cfg, log)
-	if err != nil {
-		return err
-	}
-	rt, err := router.New(cfg)
-	if err != nil {
-		return err
-	}
-	guard, err := guardrails.New(cfg.Guardrails)
-	if err != nil {
-		return err
+	var current atomic.Pointer[http.Handler]
+	var reload func() error
+	var reloadMu sync.Mutex
+	setHandler := func(h http.Handler) { current.Store(&h) }
+
+	// buildHandler turns one config into a complete HTTP handler. A reload
+	// calls it again with the new config and swaps the handler in place.
+	buildHandler := func(c *config.Config) (http.Handler, int, error) {
+		providers, err := buildProviders(ctx, c, log)
+		if err != nil {
+			return nil, 0, err
+		}
+		rt, err := router.New(c)
+		if err != nil {
+			return nil, 0, err
+		}
+		guard, err := guardrails.New(c.Guardrails)
+		if err != nil {
+			return nil, 0, err
+		}
+		semantic := sem
+		if semantic == nil && c.Cache.SemanticEnabled {
+			if redisClient != nil {
+				semantic = cache.NewRedisSemantic(redisClient, c.Redis.Prefix, c.Cache.SemanticMaxEntries)
+			} else {
+				semantic = cache.NewSemantic(c.Cache.SemanticMaxEntries)
+			}
+			sem = semantic
+		}
+		mcpManager := mcp.NewManager(c.MCP)
+		pluginRunner := plugin.New(c.Plugins)
+		gw := gateway.New(gateway.Deps{
+			Config:    c,
+			Router:    rt,
+			Providers: providers,
+			Cache:     store,
+			Semantic:  semantic,
+			Keys:      keysStore,
+			Plugins:   pluginRunner,
+			MCP:       mcpManager,
+			Guard:     guard,
+			Usage:     usageStore,
+			Limiter:   limiter,
+			Telemetry: tel,
+			Log:       log,
+		})
+		h := api.New(gw, c, tel, log, api.Services{
+			Audit: auditStore, Keys: keysStore, OIDC: oidcProvider, Cluster: clusterReg, MCP: mcpManager, Plugins: pluginRunner,
+			Reload: reload,
+		})
+		return h, len(rt.Routes()), nil
 	}
 
-	gw := gateway.New(gateway.Deps{
-		Config:    cfg,
-		Router:    rt,
-		Providers: providers,
-		Cache:     store,
-		Semantic:  sem,
-		Keys:      keysStore,
-		Plugins:   pluginRunner,
-		MCP:       mcpManager,
-		Guard:     guard,
-		Usage:     usageStore,
-		Limiter:   limiter,
-		Telemetry: tel,
-		Log:       log,
+	configPath := *path
+	reload = func() error {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		c, _, err := config.Load(configPath)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			c, err = config.LocalDefault()
+			if err != nil {
+				return err
+			}
+		}
+		if c.Server.Addr != cfg.Server.Addr {
+			log.Warn("server.addr change needs a restart; keeping the current listen address", "old", cfg.Server.Addr, "new", c.Server.Addr)
+		}
+		h, routes, err := buildHandler(c)
+		if err != nil {
+			return err
+		}
+		setHandler(h)
+		log.Info("config reloaded", "path", configPath, "routes", routes)
+		return nil
+	}
+
+	initial, routeCount, err := buildHandler(cfg)
+	if err != nil {
+		return err
+	}
+	setHandler(initial)
+	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := current.Load()
+		if h == nil {
+			http.NotFound(w, r)
+			return
+		}
+		(*h).ServeHTTP(w, r)
 	})
 
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hup:
+				if err := reload(); err != nil {
+					log.Warn("config reload failed", "err", err)
+					continue
+				}
+				_ = auditStore.Add(context.Background(), audit.Entry{
+					Time: time.Now().UTC(), Actor: "system", Action: "reload", Kind: "config", Name: configPath,
+				})
+			}
+		}
+	}()
+
 	srv := &http.Server{
-		Addr: cfg.Server.Addr,
-		Handler: api.New(gw, cfg, tel, log, api.Services{
-			Keys: keysStore, OIDC: oidcProvider, Cluster: clusterReg, MCP: mcpManager, Plugins: pluginRunner,
-		}),
+		Addr:              cfg.Server.Addr,
+		Handler:           root,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       cfg.Server.ReadTimeout.Duration,
 		WriteTimeout:      cfg.Server.WriteTimeout.Duration,
@@ -189,7 +274,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("gateway listening", "addr", cfg.Server.Addr, "routes", len(rt.Routes()))
+		log.Info("gateway listening", "addr", cfg.Server.Addr, "routes", routeCount)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

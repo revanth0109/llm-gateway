@@ -75,6 +75,7 @@ type CacheConfig struct {
 	SemanticEnabled    bool     `yaml:"semantic_enabled"`
 	SemanticThreshold  float64  `yaml:"semantic_threshold"`
 	SemanticMaxEntries int      `yaml:"semantic_max_entries"`
+	SemanticModel      string   `yaml:"semantic_model"` // optional embedding model
 }
 
 type GuardrailConfig struct {
@@ -396,6 +397,15 @@ func (c *Config) Validate() error {
 			m.Weight = 1
 		}
 		c.Models[name] = m
+	}
+
+	if c.Cache.SemanticModel != "" {
+		m, ok := c.Models[c.Cache.SemanticModel]
+		if !ok {
+			add("cache.semantic_model references unknown model %q", c.Cache.SemanticModel)
+		} else if m.Kind != "embedding" {
+			add("cache.semantic_model %q must be a model with kind: embedding", c.Cache.SemanticModel)
+		}
 	}
 
 	if len(c.Routes) == 0 {

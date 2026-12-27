@@ -12,6 +12,7 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	"github.com/revanth0109/llm-gateway/internal/audit"
 	"github.com/revanth0109/llm-gateway/internal/cluster"
 	"github.com/revanth0109/llm-gateway/internal/config"
 	"github.com/revanth0109/llm-gateway/internal/gateway"
@@ -25,6 +26,8 @@ import (
 
 // Services holds the optional run-time services of the HTTP API.
 type Services struct {
+	Audit   audit.Store
+	Reload  func() error
 	Keys    keystore.Store
 	OIDC    *oidc.Provider
 	Cluster *cluster.Registry
@@ -38,6 +41,8 @@ type API struct {
 	tel     *telemetry.Telemetry
 	log     *slog.Logger
 	keys    keystore.Store
+	audit   audit.Store
+	reload  func() error
 	oidc    *oidc.Provider
 	cluster *cluster.Registry
 	mcp     *mcp.Manager
@@ -48,11 +53,16 @@ func New(gw *gateway.Gateway, cfg *config.Config, tel *telemetry.Telemetry, log 
 	if s.Keys == nil {
 		s.Keys = gw.KeyStore()
 	}
-	a := &API{gw: gw, cfg: cfg, tel: tel, log: log, keys: s.Keys, oidc: s.OIDC, cluster: s.Cluster, mcp: s.MCP, plugins: s.Plugins}
+	if s.Audit == nil {
+		s.Audit = audit.NewMemory()
+	}
+	a := &API{gw: gw, cfg: cfg, tel: tel, log: log, keys: s.Keys, audit: s.Audit, reload: s.Reload, oidc: s.OIDC, cluster: s.Cluster, mcp: s.MCP, plugins: s.Plugins}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", a.auth(gw.ChatCompletions))
 	mux.HandleFunc("POST /openai/v1/chat/completions", a.auth(gw.ChatCompletions))
+	mux.HandleFunc("POST /v1/responses", a.auth(a.responses))
+	mux.HandleFunc("POST /openai/v1/responses", a.auth(a.responses))
 	mux.HandleFunc("POST /v1/embeddings", a.auth(gw.Embeddings))
 	mux.HandleFunc("POST /openai/v1/embeddings", a.auth(gw.Embeddings))
 	mux.HandleFunc("POST /v1/images/generations", a.auth(gw.Images))
@@ -84,6 +94,8 @@ func New(gw *gateway.Gateway, cfg *config.Config, tel *telemetry.Telemetry, log 
 	mux.HandleFunc("GET /admin/v1/teams/{name}", a.adminAuth(a.adminGetTeam))
 	mux.HandleFunc("PUT /admin/v1/teams/{name}", a.adminAuth(a.adminUpdateTeam))
 	mux.HandleFunc("DELETE /admin/v1/teams/{name}", a.adminAuth(a.adminDeleteTeam))
+	mux.HandleFunc("GET /admin/v1/audit", a.adminAuth(a.adminAudit))
+	mux.HandleFunc("POST /admin/v1/reload", a.adminAuth(a.adminReload))
 	mux.HandleFunc("GET /admin/v1/cluster", a.adminAuth(a.adminCluster))
 	mux.HandleFunc("GET /admin/v1/mcp", a.adminAuth(a.adminMCP))
 	mux.HandleFunc("GET /admin/v1/plugins", a.adminAuth(a.adminPlugins))

@@ -2,12 +2,15 @@ package gateway_test
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/revanth0109/llm-gateway/internal/api"
 	"github.com/revanth0109/llm-gateway/internal/config"
 	"github.com/revanth0109/llm-gateway/internal/keystore"
 )
@@ -93,6 +96,226 @@ func TestAdminKeysAndTeams(t *testing.T) {
 	chat2.Body.Close()
 	if chat2.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("deleted key chat status = %d, want 401", chat2.StatusCode)
+	}
+}
+
+func adminReq(t *testing.T, h *harness, method, path, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, h.srv.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer admin-secret")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestVirtualKeyExpiry(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Admin.Key = "admin-secret" })
+
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	resp := adminReq(t, h, http.MethodPost, "/admin/v1/keys",
+		`{"name":"short-lived","expires_at":"`+future+`"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create key with expiry status = %d", resp.StatusCode)
+	}
+	created := decode(t, resp)
+	value, _ := created["value"].(string)
+	if created["expires_at"] == nil {
+		t.Fatalf("created key has no expires_at: %v", created)
+	}
+	chat := h.chat(t, value, simpleBody("fast"))
+	if chat.StatusCode != http.StatusOK {
+		t.Fatalf("unexpired key chat status = %d", chat.StatusCode)
+	}
+	decode(t, chat)
+
+	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	resp = adminReq(t, h, http.MethodPost, "/admin/v1/keys",
+		`{"name":"too-late","expires_at":"`+past+`"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("create key with past expiry status = %d, want 400", resp.StatusCode)
+	}
+
+	// A key whose expiry time has passed no longer authenticates.
+	when := time.Now().Add(-time.Minute)
+	if err := h.gw.KeyStore().PutKey(context.Background(), keystore.Key{
+		Name: "old", ValueHash: keystore.HashValue("sk-gw-old"), ExpiresAt: &when,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chat2 := h.chat(t, "sk-gw-old", simpleBody("fast"))
+	chat2.Body.Close()
+	if chat2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired key chat status = %d, want 401", chat2.StatusCode)
+	}
+}
+
+func TestAdminAuditLog(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Admin.Key = "admin-secret" })
+
+	res, err := http.Get(h.srv.URL + "/admin/v1/audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("audit without admin key = %d, want 401", res.StatusCode)
+	}
+
+	resp := adminReq(t, h, http.MethodPost, "/admin/v1/teams", `{"name":"eng"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create team status = %d", resp.StatusCode)
+	}
+	resp = adminReq(t, h, http.MethodPost, "/admin/v1/keys", `{"name":"mobile-app"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create key status = %d", resp.StatusCode)
+	}
+	resp = adminReq(t, h, http.MethodDelete, "/admin/v1/keys/mobile-app", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete key status = %d", resp.StatusCode)
+	}
+
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/audit?limit=10", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("audit status = %d", resp.StatusCode)
+	}
+	out := decode(t, resp)
+	data, _ := out["data"].([]any)
+	if len(data) < 3 {
+		t.Fatalf("audit entries = %v", out)
+	}
+	first, _ := data[0].(map[string]any)
+	if first["action"] != "delete" || first["kind"] != "key" || first["name"] != "mobile-app" {
+		t.Fatalf("newest audit entry = %v", first)
+	}
+	if first["actor"] != "admin" || first["time"] == nil {
+		t.Fatalf("audit entry missing actor or time: %v", first)
+	}
+}
+
+func TestResponsesAPI(t *testing.T) {
+	h := newHarness(t, nil)
+	post := func(body string, key string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/v1/responses", strings.NewReader(body))
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	resp := post(`{"model":"fast","input":"hello responses","instructions":"be brief"}`, testKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("responses status = %d", resp.StatusCode)
+	}
+	out := decode(t, resp)
+	if out["object"] != "response" || out["status"] != "completed" {
+		t.Fatalf("responses envelope = %v", out)
+	}
+	items, _ := out["output"].([]any)
+	if len(items) == 0 {
+		t.Fatalf("output = %v", out["output"])
+	}
+	item, _ := items[0].(map[string]any)
+	if item["type"] != "message" || item["role"] != "assistant" {
+		t.Fatalf("output item = %v", item)
+	}
+	parts, _ := item["content"].([]any)
+	part, _ := parts[0].(map[string]any)
+	if part["type"] != "output_text" {
+		t.Fatalf("content part = %v", part)
+	}
+	if text, _ := part["text"].(string); !strings.Contains(text, "pong") || !strings.Contains(text, "hello responses") {
+		t.Fatalf("output text = %q", text)
+	}
+	usage, _ := out["usage"].(map[string]any)
+	if usage == nil || usage["input_tokens"].(float64) == 0 || usage["total_tokens"].(float64) == 0 {
+		t.Fatalf("usage = %v", out["usage"])
+	}
+
+	// Input can be a list of messages with content parts.
+	resp = post(`{"model":"fast","input":[{"role":"user","content":[{"type":"input_text","text":"array hello"}]}]}`, testKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("responses array input status = %d", resp.StatusCode)
+	}
+	out = decode(t, resp)
+	items, _ = out["output"].([]any)
+	item, _ = items[0].(map[string]any)
+	parts, _ = item["content"].([]any)
+	part, _ = parts[0].(map[string]any)
+	if text, _ := part["text"].(string); !strings.Contains(text, "array hello") {
+		t.Fatalf("array input output = %q", text)
+	}
+
+	// Streaming uses Responses SSE events.
+	resp = post(`{"model":"fast","input":"stream responses","stream":true}`, testKey)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("responses stream status = %d", resp.StatusCode)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	s := string(raw)
+	for _, want := range []string{"event: response.created", "event: response.output_text.delta", "event: response.completed", "stream responses"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("responses stream missing %q: %q", want, s)
+		}
+	}
+
+	// The endpoint needs a gateway key.
+	resp = post(`{"model":"fast","input":"no key"}`, "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("responses without key = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestAdminReloadEndpoint(t *testing.T) {
+	calls := 0
+	h := newHarnessWithServices(t, func(c *config.Config) { c.Admin.Key = "admin-secret" }, api.Services{
+		Reload: func() error { calls++; return nil },
+	})
+
+	res, err := http.Post(h.srv.URL+"/admin/v1/reload", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("reload without admin key = %d, want 401", res.StatusCode)
+	}
+
+	resp := adminReq(t, h, http.MethodPost, "/admin/v1/reload", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reload status = %d", resp.StatusCode)
+	}
+	out := decode(t, resp)
+	if out["reloaded"] != true || calls != 1 {
+		t.Fatalf("reload response = %v calls = %d", out, calls)
+	}
+
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/audit", "")
+	auditOut := decode(t, resp)
+	data, _ := auditOut["data"].([]any)
+	if len(data) == 0 {
+		t.Fatalf("audit entries = %v", auditOut)
+	}
+	first, _ := data[0].(map[string]any)
+	if first["action"] != "reload" || first["kind"] != "config" {
+		t.Fatalf("reload audit entry = %v", first)
 	}
 }
 

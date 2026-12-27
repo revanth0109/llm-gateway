@@ -695,6 +695,7 @@ try {
             <label class="field">Daily budget (USD)<input id="k-budget" type="number" min="0" step="0.01" placeholder="0 = none"></label>
             <label class="field">Rate limit (RPM)<input id="k-rpm" type="number" min="0" placeholder="0 = none"></label>
             <label class="field">Allowed routes<input id="k-routes" placeholder="fast, smart (blank = all)"></label>
+            <label class="field">Expires at (optional)<input id="k-expires" placeholder="e.g. 2027-01-31T00:00:00Z"></label>
           </div>
           <div style="margin-top:14px">
             <button class="btn primary" onclick="createKey()">Create key</button>
@@ -777,6 +778,16 @@ try {
               <li>With OIDC enabled, an admin session can replace the admin key.</li>
             </ul>
           </div>
+        </div>
+        <div class="card flush" style="margin-top:20px">
+          <div class="card-head">
+            <div class="card-title">
+              <h3>Admin audit</h3>
+              <p>Recent key, team and config changes</p>
+            </div>
+            <button class="btn sm ghost" onclick="loadAudit()">Refresh</button>
+          </div>
+          <div id="audit" class="empty-state">Loading...</div>
         </div>
         <div class="card flush" style="margin-top:20px">
           <div class="card-head">
@@ -983,7 +994,7 @@ function refresh(page) {
   if (page === 'keys') loadKeys();
   if (page === 'teams') { loadTeams(); fillTeams(); }
   if (page === 'cluster') loadCluster();
-  if (page === 'system') loadInfo();
+  if (page === 'system') { loadInfo(); loadAudit(); }
 }
 function setStat(id, value, hint) {
   $(id).textContent = value;
@@ -1271,6 +1282,30 @@ async function loadLogs() {
   }
 }
 
+async function loadAudit() {
+  const el = $('audit');
+  if (!el) return;
+  try {
+    const entries = (await request('/admin/v1/audit?limit=50', {}, true)).body.data || [];
+    el.className = '';
+    el.innerHTML = entries.length ? table(
+      ['Time', 'Actor', 'Action', 'Kind', 'Name', 'Detail'],
+      entries.map(e => [
+        '<span class="t-mono">' + esc(fmtTime(e.time)) + '</span>',
+        esc(e.actor || '—'),
+        '<span class="badge accent">' + esc(e.action || '') + '</span>',
+        esc(e.kind || '—'),
+        '<code>' + esc(e.name || '—') + '</code>',
+        esc(e.detail || '—')
+      ])
+    ) : '<div class="empty-state">No admin changes yet.</div>';
+  } catch (e) {
+    el.className = '';
+    const m = errorText(e);
+    el.innerHTML = m.indexOf('401') === 0 ? needKey('Set the admin key in Connection to read the audit log.') : '<div class="empty-state err">' + esc(m) + '</div>';
+  }
+}
+
 async function fillTeams() {
   try {
     const teams = (await request('/admin/v1/teams', {}, true)).body;
@@ -1289,6 +1324,10 @@ async function loadKeys() {
     cachedKeys = {};
     const rows = keys.map(k => {
       cachedKeys[k.name] = k;
+      const expired = k.expires_at && new Date(k.expires_at).getTime() <= Date.now();
+      const state = expired
+        ? '<span class="badge bad">Expired</span>'
+        : '<span class="badge ' + (k.disabled ? 'bad' : 'good') + '">' + (k.disabled ? 'Disabled' : 'Active') + '</span>';
       return [
         '<code>' + esc(k.name) + '</code>',
         '<div class="key-value"><code title="' + esc(k.value_hash || '') + '">sha256:' + esc((k.value_hash || '').slice(0, 12)) + '…</code></div>',
@@ -1296,13 +1335,14 @@ async function loadKeys() {
         k.budget_usd ? money(k.budget_usd) : '—',
         k.rate_limit_rpm || '—',
         (k.allowed_routes || []).map(esc).join(', ') || 'All',
-        '<span class="badge ' + (k.disabled ? 'bad' : 'good') + '">' + (k.disabled ? 'Disabled' : 'Active') + '</span>',
+        k.expires_at ? '<span class="t-mono">' + esc(fmtTime(k.expires_at)) + '</span>' : 'Never',
+        state,
         '<div class="row-actions"><button class="btn sm" data-action="toggle" data-name="' + esc(k.name) + '">' + (k.disabled ? 'Enable' : 'Disable') + '</button><button class="btn sm danger" data-action="delete" data-name="' + esc(k.name) + '">Delete</button></div>'
       ];
     });
     $('keys-count').textContent = keys.length + ' key' + (keys.length === 1 ? '' : 's');
     el.className = '';
-    el.innerHTML = rows.length ? table(['Name', 'Fingerprint', 'Team', 'Daily budget', 'RPM', 'Routes', 'State', 'Actions'], rows) : '<div class="empty-state">No virtual keys yet. Create one above.</div>';
+    el.innerHTML = rows.length ? table(['Name', 'Fingerprint', 'Team', 'Daily budget', 'RPM', 'Routes', 'Expires', 'State', 'Actions'], rows) : '<div class="empty-state">No virtual keys yet. Create one above.</div>';
     bindActions(el, { toggle: toggleKey, delete: deleteKey });
     fillTeams();
   } catch (e) {
@@ -1322,6 +1362,16 @@ async function createKey() {
     rate_limit_rpm: Number($('k-rpm').value || 0),
     allowed_routes: $('k-routes').value.split(',').map(s => s.trim()).filter(Boolean)
   };
+  const expiresRaw = $('k-expires').value.trim();
+  if (expiresRaw) {
+    const when = new Date(expiresRaw);
+    if (isNaN(when.getTime())) {
+      msg.className = 'muted small text-err';
+      msg.textContent = 'Expires at is not a valid date.';
+      return;
+    }
+    body.expires_at = when.toISOString();
+  }
   if (!body.name) {
     msg.className = 'muted small text-err';
     msg.textContent = 'Name is required.';
@@ -1331,7 +1381,7 @@ async function createKey() {
     const created = (await request('/admin/v1/keys', { method: 'POST', body: JSON.stringify(body) }, true)).body;
     msg.className = 'muted small text-ok';
     msg.textContent = 'Key created. Copy it now: ' + ((created && created.value) || body.value);
-    $('k-name').value = ''; $('k-value').value = ''; $('k-budget').value = ''; $('k-rpm').value = ''; $('k-routes').value = '';
+    $('k-name').value = ''; $('k-value').value = ''; $('k-budget').value = ''; $('k-rpm').value = ''; $('k-routes').value = ''; $('k-expires').value = '';
     toast('Key created');
     loadKeys();
   } catch (e) {

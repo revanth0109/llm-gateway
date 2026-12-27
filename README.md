@@ -29,18 +29,18 @@ it costs no tokens.
 | Routing | Named routes with an ordered target list. Rules send long or keyword prompts to a different route. Strategy `priority`, `cheapest` or `weighted`, set globally or per route. Targets over their context window are skipped. |
 | Load balancing | Key pools: set `api_keys` or `api_key_envs` on a provider. Requests rotate over the keys, and a retryable failure moves to the next key. A weighted route picks its primary model by smooth weighted round-robin. |
 | Fallback | Retry the next target on 429, timeout, network error or 5xx. A 4xx from the provider goes back to the client unchanged. |
-| Caching | Exact match on model, messages and sampling parameters. Optional semantic match by text similarity finds a stored answer for a close prompt on the same model. Redis when `redis.addr` is set, else a bounded in-process LRU. Only non-streaming, low-temperature requests with no tools are cached. Cache hits cost 0 USD. |
-| Guardrails | Input size limit, PII and secret detection (email, phone, SSN, card with Luhn check, API keys, private keys) with redact or block, prompt injection heuristics, output redaction and output policy patterns. Redaction happens before the cache key is computed. |
+| Caching | Exact match on model, messages and sampling parameters. Optional semantic match finds a stored answer for a close prompt on the same model: by text similarity, or by embedding vectors (cosine similarity) when `cache.semantic_model` names an embedding model. Redis when `redis.addr` is set, else a bounded in-process LRU. Only non-streaming, low-temperature requests with no tools are cached. Cache hits cost 0 USD. |
+| Guardrails | Input size limit, PII and secret detection (email, phone, SSN, card with Luhn check, API keys, private keys) with redact or block, prompt injection heuristics, output redaction and output policy patterns. Redaction happens before the cache key is computed. Streamed replies are checked too: matching text is redacted, and an output policy match stops the stream with an SSE error event. |
 | Cost | Price table per model in USD per million tokens. Provider usage is used when present, otherwise a ~4 characters per token estimate. Spend is kept per key, per day, per model. |
-| Governance | Gateway keys from `config.yaml` plus virtual keys and teams made at run time through `POST /admin/v1/keys` and `/admin/v1/teams` (memory, or Redis when set). Virtual key values are stored as SHA-256 hashes and compared in constant time, so plain text keys are not kept; a new key value is returned once at creation. Old plain text virtual keys in Redis are migrated to hashes at startup. Daily USD budgets per key and per team (402), per-key or per-team token bucket rate limits (429) and allowed routes or models (403). With Redis, limits are shared across instances. |
-| Admin API | `/admin/v1/keys`, `/admin/v1/teams`, `/admin/v1/cluster`, `/admin/v1/mcp`, `/admin/v1/plugins`. Auth is the admin key (`admin.key` or `ADMIN_KEY`) or an admin OIDC session. Keys can be disabled, updated or deleted without a restart. |
+| Governance | Gateway keys from `config.yaml` plus virtual keys and teams made at run time through `POST /admin/v1/keys` and `/admin/v1/teams` (memory, or Redis when set). Virtual key values are stored as SHA-256 hashes and compared in constant time, so plain text keys are not kept; a new key value is returned once at creation. A key can carry `expires_at`; an expired key gets 401. Old plain text virtual keys in Redis are migrated to hashes at startup. Daily USD budgets per key and per team (402), per-key or per-team token bucket rate limits (429) and allowed routes or models (403). With Redis, limits are shared across instances. |
+| Admin API | `/admin/v1/keys`, `/admin/v1/teams`, `/admin/v1/audit`, `/admin/v1/reload`, `/admin/v1/cluster`, `/admin/v1/mcp`, `/admin/v1/plugins`. Auth is the admin key (`admin.key` or `ADMIN_KEY`) or an admin OIDC session. Keys can be disabled, updated or deleted without a restart. `/admin/v1/audit` lists recent key, team and config changes (memory, or Redis when set). |
 | SSO | OIDC login (`/auth/login`, `/auth/callback`) with discovery, code exchange, RS256 ID token and JWKS check, domain or email allowlists, admin emails, and an HMAC-signed session cookie. |
 | MCP | MCP servers over streamable HTTP (`mcp.servers`). Their tools are added to non-streaming chat requests. Tool calls to MCP tools run in a loop up to `mcp.max_iterations`, and the final answer goes back to the client. |
 | Plugins | Webhook plugins on `request` and `response` events. A request plugin can block with `allow: false`; `fail_open` picks the action when a plugin cannot be reached. |
-| Drop-in endpoints | OpenAI path `/v1/...` plus `/openai/v1/...`. Anthropic Messages API at `/anthropic/v1/messages` and Gemini `generateContent` / `streamGenerateContent` at `/genai/v1beta/models/{model}:{method}` (text, images, tools, streaming), so their SDKs can point `base_url` at the gateway. |
+| Drop-in endpoints | OpenAI path `/v1/...` plus `/openai/v1/...`, including `/v1/responses` for the Responses API (text, images, instructions, function tools, streaming). Anthropic Messages API at `/anthropic/v1/messages` and Gemini `generateContent` / `streamGenerateContent` at `/genai/v1beta/models/{model}:{method}` (text, images, tools, streaming), so their SDKs can point `base_url` at the gateway. |
 | More model kinds | `kind: embedding` for `/v1/embeddings`, `kind: image` for `/v1/images/generations`, `kind: audio` for `/v1/audio/speech` and `/v1/audio/transcriptions`. OpenAI-compatible providers and `mock` support these. |
 | Cluster | Nodes send heartbeats to Redis and show in `GET /admin/v1/cluster`; a single node without Redis shows itself. |
-| Logs and console | Per-key request log at `GET /v1/logs` with request ids, plus a built-in web console at `/ui` with an overview dashboard, chat playground, usage charts, request logs, key and team management, cluster nodes, MCP and plugins, and system status. |
+| Logs and console | Per-key request log at `GET /v1/logs` with request ids, plus a built-in web console at `/ui` with an overview dashboard, chat playground, usage charts, request logs, key and team management, cluster nodes, MCP and plugins, and system status with the admin audit log. |
 | Observability | OTLP traces with `gen_ai.*` attributes (`gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`) and Prometheus metrics on `/metrics`. JSON access logs. |
 | Streaming | SSE pass-through. Output guardrails apply to buffered responses only. Usage is read from the final stream chunk. |
 | Zero-config start | If the `-config` file is missing, the gateway starts with a built-in mock route named `default` and authentication off. |
@@ -208,6 +208,15 @@ curl -sS http://127.0.0.1:8080/anthropic/v1/messages \
   -d '{"model":"fast","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}'
 ```
 
+The Responses API drop-in uses the OpenAI Responses format:
+
+```bash
+curl -sS http://127.0.0.1:8080/v1/responses \
+  -H 'Authorization: Bearer sk-gw-dev-0001' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"fast","input":"hello"}'
+```
+
 ### 5. Use real providers
 
 Set the provider key, then call a route that uses that provider. In the example
@@ -308,6 +317,26 @@ with `value_hash`) and `gw:keystore:values` (value hash -> name). At startup,
 old plain text entries are rewritten with hashes and the plain text fields are
 removed. To check, run `redis-cli hgetall gw:keystore:values`. Each field must
 be a 64-character SHA-256 hex string.
+
+Keys accept an optional `expires_at` (RFC 3339, for example
+`2027-01-31T00:00:00Z`). An expired key gets 401. Every key, team and config
+change goes to the audit log:
+
+```bash
+curl -sS http://127.0.0.1:8080/admin/v1/audit -H "Authorization: Bearer $ADMIN_KEY"
+```
+
+To reload the config without a restart, edit `config.yaml` and send SIGHUP or
+call the reload endpoint:
+
+```bash
+kill -HUP <gateway pid>
+curl -sS -X POST http://127.0.0.1:8080/admin/v1/reload -H "Authorization: Bearer $ADMIN_KEY"
+```
+
+Reload applies routes, models, providers, guardrails, config keys, plugins and
+MCP servers. A bad config is rejected and the old config stays active. Changes
+to `server.addr`, Redis, OIDC and cluster settings need a restart.
 
 Open http://127.0.0.1:8080/ui, click **Connection**, and enter the gateway key
 (for example `sk-gw-dev-0001`) and your admin key. The browser keeps these keys
@@ -445,6 +474,7 @@ Common startup checks:
 | --- | --- | --- |
 | POST | `/v1/chat/completions` | OpenAI-compatible. `model` is a route name, a concrete model name, `auto`, or empty. |
 | POST | `/openai/v1/chat/completions` | Same handler under the OpenAI drop-in prefix. |
+| POST | `/v1/responses`, `/openai/v1/responses` | OpenAI Responses API drop-in: text, images, instructions, function tools, streaming. No stored response state. |
 | GET | `/v1/models`, `/openai/v1/models` | Lists routes. |
 | GET | `/v1/usage?days=7` | Spend and tokens for the calling key, plus the last 20 requests. |
 | GET | `/v1/logs?limit=50` | Request records for the calling key, newest first (max 100). |
@@ -458,6 +488,8 @@ Common startup checks:
 | GET | `/api/info` | Enabled features (auth, admin, OIDC, MCP, plugins, cluster). |
 | GET/POST/PUT/DELETE | `/admin/v1/keys`, `/admin/v1/keys/{name}` | Virtual keys (admin auth). |
 | GET/POST/PUT/DELETE | `/admin/v1/teams`, `/admin/v1/teams/{name}` | Teams with daily budget and rate limit (admin auth). |
+| GET | `/admin/v1/audit` | Recent admin changes: keys, teams and config reloads (admin auth). |
+| POST | `/admin/v1/reload` | Reload the config file without a restart (admin auth). |
 | GET | `/admin/v1/cluster`, `/admin/v1/mcp`, `/admin/v1/plugins` | Cluster nodes, MCP servers and tools, plugin names (admin auth). |
 | GET | `/ui` | Built-in web console. |
 | GET | `/healthz` | Cache and auth status. |
@@ -494,9 +526,13 @@ at load time.
   `min_prompt_tokens`, `max_prompt_tokens`, `max_prompt_chars`, `prompt_contains`.
 - `cache.semantic_enabled`, `cache.semantic_threshold` (default 0.75),
   `cache.semantic_max_entries` (default 500) — control the semantic cache. It
-  is in Redis when `redis.addr` is set, else in process memory.
+  is in Redis when `redis.addr` is set, else in process memory. Set
+  `cache.semantic_model` to a model with `kind: embedding` to compare embedding
+  vectors by cosine similarity instead of text trigrams; a threshold of 0.8 to
+  0.9 works well for embeddings.
 - `keys` — gateway keys with `budget_usd`, `rate_limit_rpm`, `allowed_routes`.
-  With no keys, authentication is off (logged as a warning).
+  With no keys, authentication is off (logged as a warning). Virtual keys
+  accept `expires_at` (RFC 3339) and get 401 after that time.
 - `models[].kind` — `chat` (default), `embedding`, `image` or `audio`. Non-chat
   models are called by their model name on the matching endpoint.
 - `admin` — admin key for `/admin/v1/...`. A key can also come from `key_env`.
@@ -543,14 +579,19 @@ with stored-key auth, key hash storage and Redis migration of old plain text
 keys, the Bedrock, Anthropic and Gemini providers against fake endpoints
 (request translation, text, images, tools, streaming, error status mapping),
 the provider key pool, OIDC RS256 token and session checks, the MCP
-tool list and call client, and webhook plugin decisions.
+tool list and call client, webhook plugin decisions, virtual key expiry, the
+admin audit log, the reload endpoint, streaming output guardrails,
+embedding-based semantic cache and the Responses API drop-in.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
 [SECURITY.md](SECURITY.md) for how to report a security problem.
 
 ## Limits
 
-- Semantic caching uses character-trigram similarity, not an embedding model.
+- Semantic caching uses character-trigram similarity by default. With
+  `cache.semantic_model` set, it compares embedding vectors by cosine
+  similarity. An embedding call adds latency to each cacheable request, and an
+  embedding failure skips the semantic lookup for that request.
 - Without Redis, keys, teams, rate limits, cluster nodes and semantic cache
   entries are per process. Set `redis.addr` (or `REDIS_ADDR`) to share them.
 - MCP tool calls run only for non-streaming chat requests. Streaming requests
@@ -565,7 +606,14 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
   the provider reports usage.
 - If Redis fails after startup, requests still run: the rate limiter lets them
   through and cache/usage calls log a warning.
-- Output guardrails do not inspect streamed tokens as they arrive.
+- Output guardrails on streams redact each chunk and block when the text seen
+  so far matches an output policy. A PII match split across two chunks is not
+  redacted.
+- The Responses API supports text, images, instructions, function tools and
+  streaming. It does not store responses on the server, so
+  `previous_response_id`, built-in tools and file inputs are not supported.
+- Config reload does not change the listen address, Redis, OIDC or cluster
+  settings. Restart the gateway for those.
 - The Bedrock provider handles text content and function tools only. Images,
   audio, `seed`, `n` and `response_format` are not sent to Bedrock. Anthropic
   and Gemini reject audio content parts.

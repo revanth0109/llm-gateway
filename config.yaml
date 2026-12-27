@@ -23,6 +23,7 @@ cache:
   semantic_enabled: true   # also match reworded prompts by text similarity
   semantic_threshold: 0.75 # 0..1; higher means closer prompts are needed
   semantic_max_entries: 500
+  semantic_model: ""      # optional model with kind: embedding for vector matching (e.g. mock-embed); empty uses text similarity
 
 guardrails:
   enabled: true

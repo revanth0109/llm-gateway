@@ -159,7 +159,7 @@ func (g *Gateway) Authenticate(ctx context.Context, token string) (Principal, bo
 			return g.principal(ctx, k.cfg.Name, k.cfg.Team, k.cfg.BudgetUSD, k.cfg.RateLimitRPM, k.cfg.AllowedRoutes), true
 		}
 		if g.keysStore != nil {
-			if k, ok, err := g.keysStore.GetKey(ctx, token); err == nil && ok && !k.Disabled {
+			if k, ok, err := g.keysStore.GetKey(ctx, token); err == nil && ok && !k.Disabled && !k.Expired(g.now()) {
 				return g.principal(ctx, k.Name, k.Team, k.BudgetUSD, k.RateLimitRPM, k.AllowedRoutes), true
 			}
 		}
@@ -473,7 +473,15 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		g.tel.CacheHits.Add(ctx, 1, metricOpts([]attribute.KeyValue{attribute.String("gateway.cache.result", "miss")}))
 		// Semantic cache: find a stored answer for a close prompt on the same model.
 		if g.semantic != nil {
-			if raw, hit := g.semantic.Lookup(req.Model, promptText, g.cfg.Cache.SemanticThreshold); hit && serveCached("semantic", raw) {
+			if g.cfg.Cache.SemanticModel != "" {
+				if vec, ok := g.promptVector(ctx, promptText); ok {
+					if vc, ok := g.semantic.(cache.VectorCache); ok {
+						if raw, hit := vc.LookupVector(req.Model, vec, g.cfg.Cache.SemanticThreshold); hit && serveCached("semantic", raw) {
+							return
+						}
+					}
+				}
+			} else if raw, hit := g.semantic.Lookup(req.Model, promptText, g.cfg.Cache.SemanticThreshold); hit && serveCached("semantic", raw) {
 				return
 			}
 		}
@@ -790,7 +798,15 @@ func (g *Gateway) complete(w http.ResponseWriter, ctx context.Context, req *llm.
 				g.log.Warn("cache write", "err", err)
 			}
 			if g.semantic != nil {
-				g.semantic.Store(cacheKey, req.Model, req.PromptText(), raw, g.cfg.Cache.TTL.Duration)
+				if g.cfg.Cache.SemanticModel != "" {
+					if vec, ok := g.promptVector(ctx, req.PromptText()); ok {
+						if vc, ok := g.semantic.(cache.VectorCache); ok {
+							vc.StoreVector(cacheKey, req.Model, vec, raw, g.cfg.Cache.TTL.Duration)
+						}
+					}
+				} else {
+					g.semantic.Store(cacheKey, req.Model, req.PromptText(), raw, g.cfg.Cache.TTL.Duration)
+				}
 			}
 		}
 	}
@@ -819,20 +835,11 @@ func (g *Gateway) stream(w http.ResponseWriter, ctx context.Context, req *llm.Ch
 	var usageOut *llm.Usage
 	var text strings.Builder
 	clientGone := false
+	outputBlocked := false
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
-		if _, err := w.Write(append(line, '\n')); err != nil {
-			clientGone = true
-			break
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		if data, ok := bytes.CutPrefix(line, []byte("data: ")); ok {
-			if bytes.Equal(data, []byte("[DONE]")) {
-				continue
-			}
+		if data, ok := bytes.CutPrefix(line, []byte("data: ")); ok && !bytes.Equal(data, []byte("[DONE]")) {
 			var chunk struct {
 				Usage   *llm.Usage   `json:"usage"`
 				Choices []llm.Choice `json:"choices"`
@@ -841,12 +848,43 @@ func (g *Gateway) stream(w http.ResponseWriter, ctx context.Context, req *llm.Ch
 				if chunk.Usage != nil && chunk.Usage.TotalTokens > 0 {
 					usageOut = chunk.Usage
 				}
+				delta := ""
 				for _, c := range chunk.Choices {
 					if c.Delta != nil {
-						text.WriteString(c.Delta.Text())
+						delta += c.Delta.Text()
 					}
 				}
+				if delta != "" && g.guard != nil {
+					safe := delta
+					out := g.guard.InspectOutput(delta)
+					g.recordFindings(ctx, "output", out.Findings)
+					safe = out.Text
+					text.WriteString(safe)
+					if g.guard.InspectOutput(text.String()).Blocked {
+						g.tel.Guardrail.Add(ctx, 1, metricOpts([]attribute.KeyValue{
+							attribute.String("gateway.guardrail.stage", "output"),
+							attribute.String("gateway.guardrail.type", "output_policy"),
+						}))
+						span.SetStatus(codes.Error, "guardrail blocked output")
+						g.writeStreamLine(w, flusher, []byte("data: {\"error\":{\"message\":\"the model response was blocked by an output policy\",\"type\":\"guardrail_error\",\"code\":\"output_blocked\"}}"))
+						g.writeStreamLine(w, flusher, []byte("data: [DONE]"))
+						outputBlocked = true
+						break
+					}
+					if safe != delta {
+						line = rewriteStreamText(data, safe)
+					}
+				} else if delta != "" {
+					text.WriteString(delta)
+				}
 			}
+		}
+		if _, err := w.Write(append(line, '\n')); err != nil {
+			clientGone = true
+			break
+		}
+		if flusher != nil {
+			flusher.Flush()
 		}
 	}
 
@@ -857,6 +895,7 @@ func (g *Gateway) stream(w http.ResponseWriter, ctx context.Context, req *llm.Ch
 	spend := g.costs.Cost(target.Key, in, out)
 	span.SetAttributes(telemetry.AttrUsage(in, out)...)
 	span.SetAttributes(attribute.Bool("gateway.stream.client_disconnected", clientGone))
+	span.SetAttributes(attribute.Bool("gateway.stream.output_blocked", outputBlocked))
 
 	status := http.StatusOK
 	if clientGone {
@@ -869,6 +908,82 @@ func (g *Gateway) stream(w http.ResponseWriter, ctx context.Context, req *llm.Ch
 		Model: target.Key, Provider: target.Provider, Cache: "bypass",
 		PromptTokens: in, CompletionTokens: out, CostUSD: spend,
 	})
+}
+
+// writeStreamLine writes a complete SSE line and flushes it.
+func (g *Gateway) writeStreamLine(w http.ResponseWriter, flusher http.Flusher, line []byte) {
+	if _, err := w.Write(append(line, '\n', '\n')); err != nil {
+		return
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+// rewriteStreamText replaces the delta text of a single-choice stream chunk
+// with the redacted text and returns the new data line.
+func rewriteStreamText(data []byte, text string) []byte {
+	var chunk map[string]any
+	if json.Unmarshal(data, &chunk) != nil {
+		return append([]byte("data: "), data...)
+	}
+	choices, _ := chunk["choices"].([]any)
+	if len(choices) != 1 {
+		return append([]byte("data: "), data...)
+	}
+	c, _ := choices[0].(map[string]any)
+	delta, _ := c["delta"].(map[string]any)
+	if delta == nil {
+		return append([]byte("data: "), data...)
+	}
+	if _, ok := delta["content"].(string); !ok {
+		return append([]byte("data: "), data...)
+	}
+	delta["content"] = text
+	raw, err := json.Marshal(chunk)
+	if err != nil {
+		return append([]byte("data: "), data...)
+	}
+	return append([]byte("data: "), raw...)
+}
+
+// recordFindings adds guardrail finding counts to the metrics.
+func (g *Gateway) recordFindings(ctx context.Context, stage string, findings []guardrails.Finding) {
+	for _, f := range findings {
+		g.tel.Guardrail.Add(ctx, int64(f.Count), metricOpts([]attribute.KeyValue{
+			attribute.String("gateway.guardrail.stage", stage),
+			attribute.String("gateway.guardrail.type", f.Type),
+		}))
+	}
+}
+
+// promptVector embeds text with the configured cache.semantic_model.
+func (g *Gateway) promptVector(ctx context.Context, text string) ([]float32, bool) {
+	name := g.cfg.Cache.SemanticModel
+	if name == "" {
+		return nil, false
+	}
+	target, prov, err := g.capabilityTarget(name, "embedding")
+	if err != nil {
+		g.log.Warn("semantic cache embedding model", "model", name, "err", err)
+		return nil, false
+	}
+	emb, ok := prov.(provider.Embedder)
+	if !ok {
+		g.log.Warn("semantic cache model provider does not support embeddings", "model", name)
+		return nil, false
+	}
+	input, _ := json.Marshal(text)
+	resp, err := emb.Embed(ctx, &provider.EmbeddingRequest{Model: target.Model, Input: input}, target.Model)
+	if err != nil || resp == nil || len(resp.Data) == 0 || len(resp.Data[0].Embedding) == 0 {
+		g.log.Warn("semantic cache embedding failed", "model", name, "err", err)
+		return nil, false
+	}
+	vec := make([]float32, len(resp.Data[0].Embedding))
+	for i, v := range resp.Data[0].Embedding {
+		vec[i] = float32(v)
+	}
+	return vec, true
 }
 
 func (g *Gateway) setResponseHeaders(w http.ResponseWriter, route, prov, model, cacheState string, spend float64, attempts int) {
