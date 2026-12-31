@@ -35,6 +35,13 @@ func TestRedisStore(t *testing.T) {
 	if spent != 0.5 {
 		t.Fatalf("spent = %v, want 0.5", spent)
 	}
+	month, err := s.SpentMonth(ctx, "dev", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if month != 0.5 {
+		t.Fatalf("month spent = %v, want 0.5", month)
+	}
 
 	sum, err := s.Summary(ctx, "dev", 7)
 	if err != nil {
@@ -47,7 +54,7 @@ func TestRedisStore(t *testing.T) {
 	if d.CacheHits != 1 || d.PromptTokens != 30 || d.CompletionTokens != 15 || d.CostUSD != 0.5 {
 		t.Fatalf("unexpected day stat: %+v", d)
 	}
-	if sum.SpentToday != 0.5 || len(sum.Recent) != 3 {
+	if sum.SpentToday != 0.5 || sum.SpentMonth != 0.5 || len(sum.Recent) != 3 {
 		t.Fatalf("unexpected summary totals: %+v", sum)
 	}
 	if got := sum.Recent[0].Status; got != 200 {

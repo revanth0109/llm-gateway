@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -218,6 +219,44 @@ func TestBudgetBlocksRequestThatCannotFit(t *testing.T) {
 	}
 	if calls := h.prov.calls(); calls != 0 {
 		t.Fatalf("provider was called %d times, want 0", calls)
+	}
+}
+
+func TestBudgetMonthlyLimit(t *testing.T) {
+	h := newBudgetHarness(t, func(c *config.Config) {
+		c.Keys[0].BudgetUSD = 0
+		c.Keys[0].MonthlyBudgetUSD = 1.0
+	})
+	now := time.Now().UTC()
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 1, 0, time.UTC)
+	if err := h.store.Add(context.Background(), usage.Record{Key: "test", CostUSD: 1.5, At: monthStart}); err != nil {
+		t.Fatal(err)
+	}
+	resp, out := h.post(t, budgetBody(nil))
+	if resp.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("status = %d, want 402 (body %v)", resp.StatusCode, out)
+	}
+	errObj, _ := out["error"].(map[string]any)
+	msg, _ := errObj["message"].(string)
+	if !strings.Contains(msg, "monthly budget") {
+		t.Fatalf("message = %q, want a monthly budget message", msg)
+	}
+	if calls := h.prov.calls(); calls != 0 {
+		t.Fatalf("provider was called %d times, want 0", calls)
+	}
+}
+
+func TestBudgetMonthlyCapsMaxTokens(t *testing.T) {
+	h := newBudgetHarness(t, func(c *config.Config) {
+		c.Keys[0].BudgetUSD = 0
+		c.Keys[0].MonthlyBudgetUSD = 0.001
+	})
+	resp, out := h.post(t, budgetBody(map[string]any{"max_tokens": 100000}))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %v", resp.StatusCode, out)
+	}
+	if got := h.prov.lastLimit(t); got != 2493 {
+		t.Fatalf("max_tokens sent to provider = %d, want 2493", got)
 	}
 }
 

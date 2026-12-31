@@ -140,12 +140,14 @@ func RequestIDFrom(ctx context.Context) string {
 
 // Principal is the authenticated gateway key of a request.
 type Principal struct {
-	Name          string
-	Team          string
-	BudgetUSD     float64
-	TeamBudgetUSD float64
-	RateLimitRPM  int
-	AllowedRoutes []string
+	Name                 string
+	Team                 string
+	BudgetUSD            float64
+	MonthlyBudgetUSD     float64
+	TeamBudgetUSD        float64
+	TeamMonthlyBudgetUSD float64
+	RateLimitRPM         int
+	AllowedRoutes        []string
 }
 
 func WithPrincipal(ctx context.Context, p Principal) context.Context {
@@ -165,11 +167,11 @@ func (g *Gateway) Authenticate(ctx context.Context, token string) (Principal, bo
 	token = strings.TrimPrefix(token, "Bearer ")
 	if token != "" {
 		if k, ok := g.configKey(keystore.HashValue(token)); ok {
-			return g.principal(ctx, k.cfg.Name, k.cfg.Team, k.cfg.BudgetUSD, k.cfg.RateLimitRPM, k.cfg.AllowedRoutes), true
+			return g.principal(ctx, k.cfg.Name, k.cfg.Team, k.cfg.BudgetUSD, k.cfg.MonthlyBudgetUSD, k.cfg.RateLimitRPM, k.cfg.AllowedRoutes), true
 		}
 		if g.keysStore != nil {
 			if k, ok, err := g.keysStore.GetKey(ctx, token); err == nil && ok && !k.Disabled && !k.Expired(g.now()) {
-				return g.principal(ctx, k.Name, k.Team, k.BudgetUSD, k.RateLimitRPM, k.AllowedRoutes), true
+				return g.principal(ctx, k.Name, k.Team, k.BudgetUSD, k.MonthlyBudgetUSD, k.RateLimitRPM, k.AllowedRoutes), true
 			}
 		}
 	}
@@ -192,11 +194,12 @@ func (g *Gateway) configKey(hash string) (configKey, bool) {
 	return found, ok
 }
 
-func (g *Gateway) principal(ctx context.Context, name, team string, budget float64, rpm int, routes []string) Principal {
-	p := Principal{Name: name, Team: team, BudgetUSD: budget, RateLimitRPM: rpm, AllowedRoutes: routes}
+func (g *Gateway) principal(ctx context.Context, name, team string, budget, monthly float64, rpm int, routes []string) Principal {
+	p := Principal{Name: name, Team: team, BudgetUSD: budget, MonthlyBudgetUSD: monthly, RateLimitRPM: rpm, AllowedRoutes: routes}
 	if team != "" && g.keysStore != nil {
 		if t, ok, err := g.keysStore.GetTeam(ctx, team); err == nil && ok {
 			p.TeamBudgetUSD = t.BudgetUSD
+			p.TeamMonthlyBudgetUSD = t.MonthlyBudgetUSD
 			if p.RateLimitRPM == 0 {
 				p.RateLimitRPM = t.RateLimitRPM
 			}
@@ -249,6 +252,17 @@ func (g *Gateway) Summary(ctx context.Context, key string, days int) (usage.Summ
 	for _, k := range g.cfg.Keys {
 		if k.Name == key {
 			s.BudgetUSD = k.BudgetUSD
+			s.MonthlyBudgetUSD = k.MonthlyBudgetUSD
+		}
+	}
+	if g.keysStore != nil {
+		if keys, err := g.keysStore.ListKeys(ctx); err == nil {
+			for _, k := range keys {
+				if k.Name == key {
+					s.BudgetUSD = k.BudgetUSD
+					s.MonthlyBudgetUSD = k.MonthlyBudgetUSD
+				}
+			}
 		}
 	}
 	return s, nil
@@ -709,22 +723,46 @@ func (g *Gateway) runMCPRound(ctx context.Context, req *llm.ChatRequest, res *pr
 	return in, out
 }
 
-// budgetBlocked reports why a principal cannot spend more today.
+// budgetBlocked reports why a principal cannot spend more today or this month.
+// Non-chat calls use it; chat calls use planBudget for the same limits.
 func (g *Gateway) budgetBlocked(ctx context.Context, p Principal) (string, bool) {
 	today := g.now()
-	if p.BudgetUSD > 0 {
-		spent, err := g.usage.SpentOn(ctx, p.Name, today)
+	check := func(key, label string, limit float64, monthly bool) (string, bool) {
+		if limit <= 0 {
+			return "", false
+		}
+		var spent float64
+		var err error
+		if monthly {
+			spent, err = g.usage.SpentMonth(ctx, key, today)
+		} else {
+			spent, err = g.usage.SpentOn(ctx, key, today)
+		}
 		if err != nil {
-			g.log.Warn("read spend", "err", err)
+			g.log.Warn("read spend", "key", key, "monthly", monthly, "err", err)
+			return "", false
 		}
-		if spent >= p.BudgetUSD {
-			return fmt.Sprintf("daily budget of %.2f USD is used up (spent %.4f USD today)", p.BudgetUSD, spent), true
+		if spent >= limit {
+			when := "today"
+			if monthly {
+				when = "this month"
+			}
+			return fmt.Sprintf("%s of %.2f USD is used up (spent %.4f USD %s)", label, limit, spent, when), true
 		}
+		return "", false
 	}
-	if p.Team != "" && p.TeamBudgetUSD > 0 {
-		spent, err := g.usage.SpentOn(ctx, "team:"+p.Team, today)
-		if err == nil && spent >= p.TeamBudgetUSD {
-			return fmt.Sprintf("daily team budget of %.2f USD is used up (spent %.4f USD today)", p.TeamBudgetUSD, spent), true
+	if msg, over := check(p.Name, "daily budget", p.BudgetUSD, false); over {
+		return msg, true
+	}
+	if msg, over := check(p.Name, "monthly budget", p.MonthlyBudgetUSD, true); over {
+		return msg, true
+	}
+	if p.Team != "" {
+		if msg, over := check("team:"+p.Team, "daily team budget", p.TeamBudgetUSD, false); over {
+			return msg, true
+		}
+		if msg, over := check("team:"+p.Team, "monthly team budget", p.TeamMonthlyBudgetUSD, true); over {
+			return msg, true
 		}
 	}
 	return "", false
@@ -765,12 +803,13 @@ func (g *Gateway) releaseLocked(name string, amount float64) {
 	g.reserved[name] = left
 }
 
-// planBudget enforces the daily USD budget before a paid chat call. It reads
-// spend and in-flight reservations, caps max_tokens so the worst-case cost of
-// the request fits in the remaining budget, and reserves that cost until the
-// request ends. A nil reservation means no budget applies to the principal.
+// planBudget enforces the daily and monthly USD budgets before a paid chat
+// call. It reads spend and in-flight reservations, caps max_tokens so the
+// worst-case cost of the request fits in the remaining budget, and reserves
+// that cost until the request ends. A nil reservation means no budget applies.
 func (g *Gateway) planBudget(ctx context.Context, p Principal, targets []router.Target, promptTokens int, req *llm.ChatRequest) (*budgetReservation, string) {
-	if p.BudgetUSD <= 0 && (p.Team == "" || p.TeamBudgetUSD <= 0) {
+	teamLimited := p.Team != "" && (p.TeamBudgetUSD > 0 || p.TeamMonthlyBudgetUSD > 0)
+	if p.BudgetUSD <= 0 && p.MonthlyBudgetUSD <= 0 && !teamLimited {
 		return nil, ""
 	}
 	// The prompt token estimate is rough, so use a safety margin of 2x + 16
@@ -790,38 +829,51 @@ func (g *Gateway) planBudget(ctx context.Context, p Principal, targets []router.
 
 	g.reserveMu.Lock()
 	defer g.reserveMu.Unlock()
-	remaining, limited := 0.0, false
-	if p.BudgetUSD > 0 {
-		spent, err := g.usage.SpentOn(ctx, p.Name, today)
-		if err != nil {
-			g.log.Warn("read spend", "err", err)
-		}
-		if spent >= p.BudgetUSD {
-			return nil, fmt.Sprintf("daily budget of %.2f USD is used up (spent %.4f USD today)", p.BudgetUSD, spent)
-		}
-		reserved := g.reserved[p.Name]
-		left := p.BudgetUSD - spent - reserved
-		if left <= 0 {
-			return nil, fmt.Sprintf("daily budget of %.2f USD is in use by requests in progress (spent %.4f USD today, %.4f USD reserved)", p.BudgetUSD, spent, reserved)
-		}
-		remaining, limited = left, true
+	type limitCheck struct {
+		key     string
+		label   string
+		limit   float64
+		monthly bool
 	}
-	if p.Team != "" && p.TeamBudgetUSD > 0 {
-		teamKey := "team:" + p.Team
-		spent, err := g.usage.SpentOn(ctx, teamKey, today)
+	checks := []limitCheck{
+		{p.Name, "daily budget", p.BudgetUSD, false},
+		{p.Name, "monthly budget", p.MonthlyBudgetUSD, true},
+	}
+	if p.Team != "" {
+		checks = append(checks,
+			limitCheck{"team:" + p.Team, "daily team budget", p.TeamBudgetUSD, false},
+			limitCheck{"team:" + p.Team, "monthly team budget", p.TeamMonthlyBudgetUSD, true},
+		)
+	}
+	remaining, limitName, limited := 0.0, "", false
+	for _, c := range checks {
+		if c.limit <= 0 {
+			continue
+		}
+		var spent float64
+		var err error
+		if c.monthly {
+			spent, err = g.usage.SpentMonth(ctx, c.key, today)
+		} else {
+			spent, err = g.usage.SpentOn(ctx, c.key, today)
+		}
 		if err != nil {
-			g.log.Warn("read team spend", "err", err)
+			g.log.Warn("read spend", "key", c.key, "monthly", c.monthly, "err", err)
 		}
-		if spent >= p.TeamBudgetUSD {
-			return nil, fmt.Sprintf("daily team budget of %.2f USD is used up (spent %.4f USD today)", p.TeamBudgetUSD, spent)
+		when := "today"
+		if c.monthly {
+			when = "this month"
 		}
-		reserved := g.reserved[teamKey]
-		left := p.TeamBudgetUSD - spent - reserved
+		if spent >= c.limit {
+			return nil, fmt.Sprintf("%s of %.2f USD is used up (spent %.4f USD %s)", c.label, c.limit, spent, when)
+		}
+		reserved := g.reserved[c.key]
+		left := c.limit - spent - reserved
 		if left <= 0 {
-			return nil, fmt.Sprintf("daily team budget of %.2f USD is in use by requests in progress (spent %.4f USD today, %.4f USD reserved)", p.TeamBudgetUSD, spent, reserved)
+			return nil, fmt.Sprintf("%s of %.2f USD is in use by requests in progress (spent %.4f USD %s, %.4f USD reserved)", c.label, c.limit, spent, when, reserved)
 		}
 		if !limited || left < remaining {
-			remaining, limited = left, true
+			remaining, limitName, limited = left, c.label, true
 		}
 	}
 	if !limited {
@@ -829,7 +881,7 @@ func (g *Gateway) planBudget(ctx context.Context, p Principal, targets []router.
 	}
 
 	if inputCost >= remaining {
-		return nil, fmt.Sprintf("request would exceed the daily budget: estimated input cost is %.6f USD, remaining budget is %.6f USD", inputCost, remaining)
+		return nil, fmt.Sprintf("request would exceed the %s: estimated input cost is %.6f USD, remaining budget is %.6f USD", limitName, inputCost, remaining)
 	}
 	desired := req.MaxOutputTokens()
 	implicit := desired <= 0
@@ -843,7 +895,7 @@ func (g *Gateway) planBudget(ctx context.Context, p Principal, targets []router.
 	if outPrice > 0 {
 		affordable := int(math.Floor((remaining - inputCost) / outPrice * 1e6))
 		if affordable < 1 {
-			return nil, fmt.Sprintf("request would exceed the daily budget: %.6f USD is left, not enough for one output token", remaining)
+			return nil, fmt.Sprintf("request would exceed the %s: %.6f USD is left, not enough for one output token", limitName, remaining)
 		}
 		if limit > affordable {
 			limit = affordable
@@ -853,7 +905,7 @@ func (g *Gateway) planBudget(ctx context.Context, p Principal, targets []router.
 	amount := inputCost + float64(limit)/1e6*outPrice
 	g.reserved[p.Name] += amount
 	r := &budgetReservation{g: g, key: p.Name, amount: amount}
-	if p.Team != "" && p.TeamBudgetUSD > 0 {
+	if p.Team != "" && teamLimited {
 		r.team = p.Team
 		g.reserved["team:"+p.Team] += amount
 	}

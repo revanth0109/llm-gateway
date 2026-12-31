@@ -19,6 +19,7 @@ import (
 
 	"github.com/revanth0109/llm-gateway/internal/api"
 	"github.com/revanth0109/llm-gateway/internal/audit"
+	"github.com/revanth0109/llm-gateway/internal/budgetreq"
 	"github.com/revanth0109/llm-gateway/internal/cache"
 	"github.com/revanth0109/llm-gateway/internal/cluster"
 	"github.com/revanth0109/llm-gateway/internal/config"
@@ -100,10 +101,12 @@ func run() error {
 	var limiter ratelimit.Limiter = ratelimit.New()
 	var keysStore keystore.Store = keystore.NewMemory()
 	var auditStore audit.Store = audit.NewMemory()
+	var budgetReqStore budgetreq.Store = budgetreq.NewMemory()
 	if redisClient != nil {
 		usageStore = usage.NewRedis(redisClient, cfg.Redis.Prefix)
 		limiter = ratelimit.NewRedis(redisClient, cfg.Redis.Prefix)
 		auditStore = audit.NewRedis(redisClient, cfg.Redis.Prefix)
+		budgetReqStore = budgetreq.NewRedis(redisClient, cfg.Redis.Prefix)
 		redisKeys := keystore.NewRedis(redisClient, cfg.Redis.Prefix)
 		if err := redisKeys.Migrate(ctx); err != nil {
 			log.Warn("migrate virtual keys to SHA-256 hashes", "err", err)
@@ -199,7 +202,7 @@ func run() error {
 			Log:       log,
 		})
 		h := api.New(gw, c, tel, log, api.Services{
-			Audit: auditStore, Keys: keysStore, OIDC: oidcProvider, Cluster: clusterReg, MCP: mcpManager, Plugins: pluginRunner,
+			Audit: auditStore, Keys: keysStore, BudgetRequests: budgetReqStore, OIDC: oidcProvider, Cluster: clusterReg, MCP: mcpManager, Plugins: pluginRunner,
 			Reload: rl.Reload,
 		})
 		return h, len(rt.Routes()), nil

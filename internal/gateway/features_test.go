@@ -156,6 +156,165 @@ func TestVirtualKeyExpiry(t *testing.T) {
 	}
 }
 
+func TestBudgetIncreaseRequests(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Admin.Key = "admin-secret" })
+
+	resp := adminReq(t, h, http.MethodPost, "/admin/v1/keys",
+		`{"name":"app","budget_usd":5,"monthly_budget_usd":50,"allowed_routes":["*"]}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create key status = %d", resp.StatusCode)
+	}
+	created := decode(t, resp)
+	value, _ := created["value"].(string)
+	if value == "" {
+		t.Fatal("created key has no value")
+	}
+
+	keyReq := func(method, path, key, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, h.srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// A reason of at least 10 characters is required.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", value, `{"daily_budget_usd":10,"reason":"short"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("short reason status = %d, want 400", resp.StatusCode)
+	}
+
+	// The requested budget must be higher than the current one.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", value, `{"daily_budget_usd":4,"reason":"Need more headroom for launch week traffic"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("lower budget status = %d, want 400", resp.StatusCode)
+	}
+
+	// Config keys cannot use the request flow.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", testKey, `{"daily_budget_usd":10,"reason":"Need more headroom for launch week traffic"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("config key request status = %d, want 400", resp.StatusCode)
+	}
+
+	// A valid request for both budgets with a reason.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", value,
+		`{"daily_budget_usd":10,"monthly_budget_usd":100,"reason":"Need more headroom for launch week traffic"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create request status = %d", resp.StatusCode)
+	}
+	req1 := decode(t, resp)
+	id1, _ := req1["id"].(string)
+	if id1 == "" || req1["status"] != "pending" || req1["key"] != "app" ||
+		req1["reason"] != "Need more headroom for launch week traffic" || req1["daily_budget_usd"] != 10.0 || req1["monthly_budget_usd"] != 100.0 {
+		t.Fatalf("created request = %v", req1)
+	}
+
+	// Only one pending request per key.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", value, `{"daily_budget_usd":20,"reason":"Another request while the first is pending"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("second pending request status = %d, want 409", resp.StatusCode)
+	}
+
+	// The key sees its own request.
+	resp = keyReq(http.MethodGet, "/v1/budget-requests", value, "")
+	mine := decode(t, resp)
+	if data, _ := mine["data"].([]any); len(data) != 1 {
+		t.Fatalf("own requests = %v", mine)
+	}
+
+	// The admin list needs the admin key.
+	res, err := http.Get(h.srv.URL + "/admin/v1/budget-requests")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("admin list without key = %d, want 401", res.StatusCode)
+	}
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/budget-requests?status=pending", "")
+	pending := decode(t, resp)
+	if data, _ := pending["data"].([]any); len(data) != 1 {
+		t.Fatalf("pending requests = %v", pending)
+	}
+
+	// Approve raises both budgets and records the reviewer.
+	resp = adminReq(t, h, http.MethodPost, "/admin/v1/budget-requests/"+id1+"/approve", `{"note":"Approved for launch"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve status = %d", resp.StatusCode)
+	}
+	approved := decode(t, resp)
+	if approved["status"] != "approved" || approved["reviewed_by"] != "admin" ||
+		approved["reviewed_at"] == nil || approved["review_note"] != "Approved for launch" {
+		t.Fatalf("approved request = %v", approved)
+	}
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/keys/app", "")
+	keyOut := decode(t, resp)
+	if keyOut["budget_usd"] != 10.0 || keyOut["monthly_budget_usd"] != 100.0 {
+		t.Fatalf("key budgets after approval = %v", keyOut)
+	}
+
+	// A reviewed request cannot be reviewed again.
+	resp = adminReq(t, h, http.MethodPost, "/admin/v1/budget-requests/"+id1+"/approve", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("second approve status = %d, want 409", resp.StatusCode)
+	}
+
+	// The key still works after the budget change.
+	chat := h.chat(t, value, simpleBody("fast"))
+	if chat.StatusCode != http.StatusOK {
+		t.Fatalf("chat with updated key status = %d", chat.StatusCode)
+	}
+	decode(t, chat)
+
+	// Reject a second request with a note; the budget does not change.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", value, `{"monthly_budget_usd":200,"reason":"Quarter end campaign will double traffic"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("second request status = %d", resp.StatusCode)
+	}
+	req2 := decode(t, resp)
+	id2, _ := req2["id"].(string)
+	resp = adminReq(t, h, http.MethodPost, "/admin/v1/budget-requests/"+id2+"/reject", `{"note":"Use the cache first"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reject status = %d", resp.StatusCode)
+	}
+	rejected := decode(t, resp)
+	if rejected["status"] != "rejected" || rejected["review_note"] != "Use the cache first" {
+		t.Fatalf("rejected request = %v", rejected)
+	}
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/keys/app", "")
+	keyOut = decode(t, resp)
+	if keyOut["monthly_budget_usd"] != 100.0 {
+		t.Fatalf("key budgets after rejection = %v", keyOut)
+	}
+
+	// The audit log records the decision.
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/audit?limit=20", "")
+	auditOut := decode(t, resp)
+	entries, _ := auditOut["data"].([]any)
+	found := false
+	for _, e := range entries {
+		ent, _ := e.(map[string]any)
+		if ent["action"] == "approve" && ent["kind"] == "budget_request" && ent["name"] == id1 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("approve audit entry missing: %v", auditOut)
+	}
+}
+
 func TestAdminAuditLog(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.Admin.Key = "admin-secret" })
 

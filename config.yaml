@@ -193,13 +193,16 @@ routes:
 keys:
   - name: dev
     value: "sk-gw-dev-0001"
-    budget_usd: 5.00        # daily budget in USD, 0 means unlimited
+    budget_usd: 5.00            # daily budget in USD, 0 means unlimited
+    monthly_budget_usd: 50.00   # monthly budget in USD, 0 means unlimited
     rate_limit_rpm: 120
     allowed_routes: ["*"]
-  # To cap Bedrock spend, allow only the Bedrock route and set a daily budget:
+  # To cap Bedrock spend, allow only the Bedrock route and set daily and
+  # monthly budgets:
   # - name: bedrock-app
   #   value: "sk-gw-bedrock-0001"
   #   budget_usd: 5.00
+  #   monthly_budget_usd: 100.00
   #   allowed_routes: [bedrock]
 
 # Admin API for virtual keys and teams. Any non-empty key turns admin on.

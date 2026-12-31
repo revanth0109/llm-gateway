@@ -26,15 +26,22 @@ func (r *Redis) dayKey(key, day string) string {
 
 func (r *Redis) logKey(key string) string { return r.prefix + "log:" + key }
 
+func (r *Redis) monthKey(key, month string) string {
+	return fmt.Sprintf("%smonth:%s:%s", r.prefix, key, month)
+}
+
 func (r *Redis) Add(ctx context.Context, rec Record) error {
 	if rec.At.IsZero() {
 		rec.At = time.Now()
 	}
 	day := DayKey(rec.At)
 	hash := r.dayKey(rec.Key, day)
+	monthHash := r.monthKey(rec.Key, MonthKey(rec.At))
 	cost := fmt.Sprintf("%.10f", rec.CostUSD)
 
 	pipe := r.client.TxPipeline()
+	pipe.HIncrByFloat(ctx, monthHash, "cost", rec.CostUSD)
+	pipe.Expire(ctx, monthHash, 400*24*time.Hour)
 	pipe.HIncrBy(ctx, hash, "requests", 1)
 	pipe.HIncrBy(ctx, hash, "prompt_tokens", int64(rec.PromptTokens))
 	pipe.HIncrBy(ctx, hash, "completion_tokens", int64(rec.CompletionTokens))
@@ -95,6 +102,15 @@ func (r *Redis) SpentOn(ctx context.Context, key string, day time.Time) (float64
 	return v, err
 }
 
+// SpentMonth returns the total cost of a key in a UTC month.
+func (r *Redis) SpentMonth(ctx context.Context, key string, month time.Time) (float64, error) {
+	v, err := r.client.HGet(ctx, r.monthKey(key, MonthKey(month)), "cost").Float64()
+	if err == redis.Nil {
+		return 0, nil
+	}
+	return v, err
+}
+
 func (r *Redis) Summary(ctx context.Context, key string, days int) (Summary, error) {
 	if days <= 0 {
 		days = 7
@@ -127,7 +143,11 @@ func (r *Redis) Summary(ctx context.Context, key string, days int) (Summary, err
 		out.Requests += st.Requests
 	}
 	sortDays(out.Days)
-	out.SpentToday = out.totalFor(DayKey(time.Now()))
+	now := time.Now()
+	out.SpentToday = out.totalFor(DayKey(now))
+	if month, err := r.SpentMonth(ctx, key, now); err == nil {
+		out.SpentMonth = month
+	}
 
 	raw, err := r.client.LRange(ctx, r.logKey(key), 0, 19).Result()
 	if err != nil && err != redis.Nil {

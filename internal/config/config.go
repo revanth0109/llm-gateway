@@ -154,12 +154,13 @@ type RouteConfig struct {
 }
 
 type KeyConfig struct {
-	Name          string   `yaml:"name"`
-	Value         string   `yaml:"value"`
-	Team          string   `yaml:"team"`
-	BudgetUSD     float64  `yaml:"budget_usd"`
-	RateLimitRPM  int      `yaml:"rate_limit_rpm"`
-	AllowedRoutes []string `yaml:"allowed_routes"`
+	Name             string   `yaml:"name"`
+	Value            string   `yaml:"value"`
+	Team             string   `yaml:"team"`
+	BudgetUSD        float64  `yaml:"budget_usd"` // daily budget
+	MonthlyBudgetUSD float64  `yaml:"monthly_budget_usd"`
+	RateLimitRPM     int      `yaml:"rate_limit_rpm"`
+	AllowedRoutes    []string `yaml:"allowed_routes"`
 }
 
 type AdminConfig struct {
