@@ -26,22 +26,15 @@ func (r *Redis) dayKey(key, day string) string {
 
 func (r *Redis) logKey(key string) string { return r.prefix + "log:" + key }
 
-func (r *Redis) monthKey(key, month string) string {
-	return fmt.Sprintf("%smonth:%s:%s", r.prefix, key, month)
-}
-
 func (r *Redis) Add(ctx context.Context, rec Record) error {
 	if rec.At.IsZero() {
 		rec.At = time.Now()
 	}
 	day := DayKey(rec.At)
 	hash := r.dayKey(rec.Key, day)
-	monthHash := r.monthKey(rec.Key, MonthKey(rec.At))
 	cost := fmt.Sprintf("%.10f", rec.CostUSD)
 
 	pipe := r.client.TxPipeline()
-	pipe.HIncrByFloat(ctx, monthHash, "cost", rec.CostUSD)
-	pipe.Expire(ctx, monthHash, 400*24*time.Hour)
 	pipe.HIncrBy(ctx, hash, "requests", 1)
 	pipe.HIncrBy(ctx, hash, "prompt_tokens", int64(rec.PromptTokens))
 	pipe.HIncrBy(ctx, hash, "completion_tokens", int64(rec.CompletionTokens))
@@ -102,13 +95,33 @@ func (r *Redis) SpentOn(ctx context.Context, key string, day time.Time) (float64
 	return v, err
 }
 
-// SpentMonth returns the total cost of a key in a UTC month.
+// SpentMonth returns the total cost of a key in a UTC month. It sums the
+// daily usage hashes for every day of the month, so usage recorded before
+// monthly totals existed is included too.
 func (r *Redis) SpentMonth(ctx context.Context, key string, month time.Time) (float64, error) {
-	v, err := r.client.HGet(ctx, r.monthKey(key, MonthKey(month)), "cost").Float64()
-	if err == redis.Nil {
-		return 0, nil
+	month = month.UTC()
+	year, mon, _ := month.Date()
+	start := time.Date(year, mon, 1, 0, 0, 0, 0, time.UTC)
+	pipe := r.client.Pipeline()
+	cmds := make([]*redis.StringCmd, 0, 31)
+	for day := start; day.Month() == mon; day = day.AddDate(0, 0, 1) {
+		cmds = append(cmds, pipe.HGet(ctx, r.dayKey(key, DayKey(day)), "cost"))
 	}
-	return v, err
+	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+		return 0, err
+	}
+	total := 0.0
+	for _, cmd := range cmds {
+		v, err := cmd.Float64()
+		if err == redis.Nil {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		total += v
+	}
+	return total, nil
 }
 
 func (r *Redis) Summary(ctx context.Context, key string, days int) (Summary, error) {
