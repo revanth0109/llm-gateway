@@ -14,6 +14,7 @@ import (
 )
 
 type budgetRequestIn struct {
+	Team             string  `json:"team"`
 	DailyBudgetUSD   float64 `json:"daily_budget_usd"`
 	MonthlyBudgetUSD float64 `json:"monthly_budget_usd"`
 	Reason           string  `json:"reason"`
@@ -32,8 +33,44 @@ func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	return err
 }
 
-// createBudgetRequest lets a virtual key ask for a higher daily or monthly
-// budget. The request needs a reason and waits for an admin decision.
+// checkBudgetIncrease checks the requested budget values against the current
+// budgets and returns a message when the request is not valid.
+func checkBudgetIncrease(currentDaily, currentMonthly float64, in budgetRequestIn) string {
+	if in.DailyBudgetUSD < 0 || in.MonthlyBudgetUSD < 0 {
+		return "budgets must not be negative"
+	}
+	if in.DailyBudgetUSD == 0 && in.MonthlyBudgetUSD == 0 {
+		return "daily_budget_usd or monthly_budget_usd is required"
+	}
+	if in.DailyBudgetUSD > 0 {
+		if currentDaily <= 0 {
+			return "the current daily budget is unlimited; it cannot be increased"
+		}
+		if in.DailyBudgetUSD <= currentDaily {
+			return fmt.Sprintf("requested daily budget %.2f USD must be higher than the current daily budget %.2f USD", in.DailyBudgetUSD, currentDaily)
+		}
+	}
+	if in.MonthlyBudgetUSD > 0 {
+		if currentMonthly <= 0 {
+			return "the current monthly budget is unlimited; it cannot be increased"
+		}
+		if in.MonthlyBudgetUSD <= currentMonthly {
+			return fmt.Sprintf("requested monthly budget %.2f USD must be higher than the current monthly budget %.2f USD", in.MonthlyBudgetUSD, currentMonthly)
+		}
+	}
+	return ""
+}
+
+func requestTarget(req budgetreq.Request) string {
+	if req.Team != "" {
+		return "team=" + req.Team
+	}
+	return "key=" + req.Key
+}
+
+// createBudgetRequest lets a key ask for a higher daily or monthly budget for
+// itself or for its team. The request needs a reason and waits for an admin
+// decision.
 func (a *API) createBudgetRequest(w http.ResponseWriter, r *http.Request) {
 	p, ok := gateway.PrincipalFrom(r.Context())
 	if !ok {
@@ -50,92 +87,102 @@ func (a *API) createBudgetRequest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "reason_required", "invalid_request_error", "a reason of at least 10 characters is required")
 		return
 	}
-	if in.DailyBudgetUSD < 0 || in.MonthlyBudgetUSD < 0 {
-		writeError(w, http.StatusBadRequest, "invalid_budget", "invalid_request_error", "budgets must not be negative")
-		return
-	}
-	if in.DailyBudgetUSD == 0 && in.MonthlyBudgetUSD == 0 {
-		writeError(w, http.StatusBadRequest, "invalid_budget", "invalid_request_error", "daily_budget_usd or monthly_budget_usd is required")
-		return
-	}
-	k, found := a.findKey(r, p.Name)
-	if !found {
-		writeError(w, http.StatusBadRequest, "not_virtual_key", "invalid_request_error", "budget increase requests work only for virtual keys; this key comes from config.yaml")
-		return
-	}
-	if in.DailyBudgetUSD > 0 {
-		if k.BudgetUSD <= 0 {
-			writeError(w, http.StatusBadRequest, "invalid_budget", "invalid_request_error", "the current daily budget is unlimited; it cannot be increased")
-			return
-		}
-		if in.DailyBudgetUSD <= k.BudgetUSD {
-			writeError(w, http.StatusBadRequest, "invalid_budget", "invalid_request_error",
-				fmt.Sprintf("requested daily budget %.2f USD must be higher than the current daily budget %.2f USD", in.DailyBudgetUSD, k.BudgetUSD))
-			return
-		}
-	}
-	if in.MonthlyBudgetUSD > 0 {
-		if k.MonthlyBudgetUSD <= 0 {
-			writeError(w, http.StatusBadRequest, "invalid_budget", "invalid_request_error", "the current monthly budget is unlimited; it cannot be increased")
-			return
-		}
-		if in.MonthlyBudgetUSD <= k.MonthlyBudgetUSD {
-			writeError(w, http.StatusBadRequest, "invalid_budget", "invalid_request_error",
-				fmt.Sprintf("requested monthly budget %.2f USD must be higher than the current monthly budget %.2f USD", in.MonthlyBudgetUSD, k.MonthlyBudgetUSD))
-			return
-		}
-	}
-	pending, err := a.budgetReqs.List(r.Context(), p.Name, budgetreq.StatusPending)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
-		return
-	}
-	if len(pending) > 0 {
-		writeError(w, http.StatusConflict, "request_pending", "invalid_request_error", "this key already has a pending budget request")
-		return
-	}
+	team := strings.TrimSpace(in.Team)
 	req := budgetreq.Request{
-		ID:                      "br_" + randomToken(12),
-		Key:                     p.Name,
-		CurrentDailyBudgetUSD:   k.BudgetUSD,
-		CurrentMonthlyBudgetUSD: k.MonthlyBudgetUSD,
-		DailyBudgetUSD:          in.DailyBudgetUSD,
-		MonthlyBudgetUSD:        in.MonthlyBudgetUSD,
-		Reason:                  reason,
-		Status:                  budgetreq.StatusPending,
-		RequestedAt:             time.Now().UTC(),
+		ID:               "br_" + randomToken(12),
+		RequestedBy:      p.Name,
+		DailyBudgetUSD:   in.DailyBudgetUSD,
+		MonthlyBudgetUSD: in.MonthlyBudgetUSD,
+		Reason:           reason,
+		Status:           budgetreq.StatusPending,
+		RequestedAt:      time.Now().UTC(),
+	}
+	if team != "" {
+		if p.Team != team {
+			writeError(w, http.StatusForbidden, "wrong_team", "permission_error", fmt.Sprintf("this key does not belong to team %q", team))
+			return
+		}
+		t, ok, err := a.keys.GetTeam(r.Context(), team)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
+			return
+		}
+		if !ok {
+			writeError(w, http.StatusBadRequest, "unknown_team", "invalid_request_error", fmt.Sprintf("team %q does not exist", team))
+			return
+		}
+		if msg := checkBudgetIncrease(t.BudgetUSD, t.MonthlyBudgetUSD, in); msg != "" {
+			writeError(w, http.StatusBadRequest, "invalid_budget", "invalid_request_error", msg)
+			return
+		}
+		pending, err := a.budgetReqs.List(r.Context(), "", team, budgetreq.StatusPending)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
+			return
+		}
+		if len(pending) > 0 {
+			writeError(w, http.StatusConflict, "request_pending", "invalid_request_error", fmt.Sprintf("team %q already has a pending budget request", team))
+			return
+		}
+		req.Team = team
+		req.CurrentDailyBudgetUSD = t.BudgetUSD
+		req.CurrentMonthlyBudgetUSD = t.MonthlyBudgetUSD
+	} else {
+		k, found := a.findKey(r, p.Name)
+		if !found {
+			writeError(w, http.StatusBadRequest, "not_virtual_key", "invalid_request_error", "budget increase requests work only for virtual keys; this key comes from config.yaml")
+			return
+		}
+		if msg := checkBudgetIncrease(k.BudgetUSD, k.MonthlyBudgetUSD, in); msg != "" {
+			writeError(w, http.StatusBadRequest, "invalid_budget", "invalid_request_error", msg)
+			return
+		}
+		pending, err := a.budgetReqs.List(r.Context(), p.Name, "", budgetreq.StatusPending)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
+			return
+		}
+		if len(pending) > 0 {
+			writeError(w, http.StatusConflict, "request_pending", "invalid_request_error", "this key already has a pending budget request")
+			return
+		}
+		req.Key = p.Name
+		req.CurrentDailyBudgetUSD = k.BudgetUSD
+		req.CurrentMonthlyBudgetUSD = k.MonthlyBudgetUSD
 	}
 	if err := a.budgetReqs.Create(r.Context(), req); err != nil {
 		writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
 		return
 	}
 	a.recordAudit(r, "request", "budget_request", req.ID,
-		fmt.Sprintf("key=%s daily=%.2f monthly=%.2f reason=%s", req.Key, req.DailyBudgetUSD, req.MonthlyBudgetUSD, req.Reason))
+		fmt.Sprintf("%s daily=%.2f monthly=%.2f reason=%s", requestTarget(req), req.DailyBudgetUSD, req.MonthlyBudgetUSD, req.Reason))
 	writeJSONStatus(w, http.StatusCreated, req)
 }
 
-// listMyBudgetRequests lists the budget requests of the calling key.
+// listMyBudgetRequests lists the budget requests for the calling key and team.
 func (a *API) listMyBudgetRequests(w http.ResponseWriter, r *http.Request) {
 	p, ok := gateway.PrincipalFrom(r.Context())
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "authentication_error", "missing or invalid gateway key")
 		return
 	}
-	a.writeBudgetRequests(w, r, p.Name)
+	a.writeBudgetRequests(w, r, p.Name, p.Team, r.URL.Query().Get("status"))
 }
 
-// adminListBudgetRequests lists all budget requests, newest first.
+// adminListBudgetRequests lists budget requests, newest first. Optional key,
+// team and status query values filter the list.
 func (a *API) adminListBudgetRequests(w http.ResponseWriter, r *http.Request) {
-	a.writeBudgetRequests(w, r, "")
+	q := r.URL.Query()
+	a.writeBudgetRequests(w, r, strings.TrimSpace(q.Get("key")), strings.TrimSpace(q.Get("team")), q.Get("status"))
 }
 
-func (a *API) writeBudgetRequests(w http.ResponseWriter, r *http.Request, key string) {
-	status := strings.TrimSpace(r.URL.Query().Get("status"))
+func (a *API) writeBudgetRequests(w http.ResponseWriter, r *http.Request, key, team, status string) {
+	status = strings.TrimSpace(status)
 	if status != "" && status != budgetreq.StatusPending && status != budgetreq.StatusApproved && status != budgetreq.StatusRejected {
 		writeError(w, http.StatusBadRequest, "invalid_status", "invalid_request_error", "status must be pending, approved or rejected")
 		return
 	}
-	list, err := a.budgetReqs.List(r.Context(), key, status)
+	list, err := a.budgetReqs.List(r.Context(), key, team, status)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
 		return
@@ -153,7 +200,8 @@ func (a *API) reviewer(r *http.Request) string {
 	return "admin"
 }
 
-// adminApproveBudgetRequest raises the budget of the key in a pending request.
+// adminApproveBudgetRequest raises the budget of the key or team in a pending
+// request.
 func (a *API) adminApproveBudgetRequest(w http.ResponseWriter, r *http.Request) {
 	var in budgetReviewIn
 	if err := decodeOptionalJSON(w, r, &in); err != nil {
@@ -164,20 +212,45 @@ func (a *API) adminApproveBudgetRequest(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	k, found := a.findKey(r, req.Key)
-	if !found {
-		writeError(w, http.StatusConflict, "key_missing", "invalid_request_error", "the key for this request no longer exists")
-		return
-	}
-	if req.DailyBudgetUSD > 0 {
-		k.BudgetUSD = req.DailyBudgetUSD
-	}
-	if req.MonthlyBudgetUSD > 0 {
-		k.MonthlyBudgetUSD = req.MonthlyBudgetUSD
-	}
-	if err := a.keys.PutKey(r.Context(), k); err != nil {
-		writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
-		return
+	var detail string
+	if req.Team != "" {
+		t, found, err := a.keys.GetTeam(r.Context(), req.Team)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
+			return
+		}
+		if !found {
+			writeError(w, http.StatusConflict, "team_missing", "invalid_request_error", "the team for this request no longer exists")
+			return
+		}
+		if req.DailyBudgetUSD > 0 {
+			t.BudgetUSD = req.DailyBudgetUSD
+		}
+		if req.MonthlyBudgetUSD > 0 {
+			t.MonthlyBudgetUSD = req.MonthlyBudgetUSD
+		}
+		if err := a.keys.PutTeam(r.Context(), t); err != nil {
+			writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
+			return
+		}
+		detail = fmt.Sprintf("team=%s daily=%.2f monthly=%.2f", req.Team, t.BudgetUSD, t.MonthlyBudgetUSD)
+	} else {
+		k, found := a.findKey(r, req.Key)
+		if !found {
+			writeError(w, http.StatusConflict, "key_missing", "invalid_request_error", "the key for this request no longer exists")
+			return
+		}
+		if req.DailyBudgetUSD > 0 {
+			k.BudgetUSD = req.DailyBudgetUSD
+		}
+		if req.MonthlyBudgetUSD > 0 {
+			k.MonthlyBudgetUSD = req.MonthlyBudgetUSD
+		}
+		if err := a.keys.PutKey(r.Context(), k); err != nil {
+			writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
+			return
+		}
+		detail = fmt.Sprintf("key=%s daily=%.2f monthly=%.2f", req.Key, k.BudgetUSD, k.MonthlyBudgetUSD)
 	}
 	now := time.Now().UTC()
 	req.Status = budgetreq.StatusApproved
@@ -188,8 +261,7 @@ func (a *API) adminApproveBudgetRequest(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
 		return
 	}
-	a.recordAudit(r, "approve", "budget_request", req.ID,
-		fmt.Sprintf("key=%s daily=%.2f monthly=%.2f", req.Key, k.BudgetUSD, k.MonthlyBudgetUSD))
+	a.recordAudit(r, "approve", "budget_request", req.ID, detail)
 	writeJSON(w, req)
 }
 
@@ -213,7 +285,7 @@ func (a *API) adminRejectBudgetRequest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
 		return
 	}
-	a.recordAudit(r, "reject", "budget_request", req.ID, fmt.Sprintf("key=%s note=%s", req.Key, req.ReviewNote))
+	a.recordAudit(r, "reject", "budget_request", req.ID, fmt.Sprintf("%s note=%s", requestTarget(req), req.ReviewNote))
 	writeJSON(w, req)
 }
 

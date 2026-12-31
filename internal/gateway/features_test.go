@@ -315,6 +315,176 @@ func TestBudgetIncreaseRequests(t *testing.T) {
 	}
 }
 
+func TestTeamBudgetIncreaseRequests(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Admin.Key = "admin-secret" })
+
+	resp := adminReq(t, h, http.MethodPost, "/admin/v1/teams",
+		`{"name":"eng","budget_usd":20,"monthly_budget_usd":200,"rate_limit_rpm":100}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create team status = %d", resp.StatusCode)
+	}
+	decode(t, resp)
+
+	resp = adminReq(t, h, http.MethodPost, "/admin/v1/keys",
+		`{"name":"team-app","team":"eng","allowed_routes":["*"]}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create team key status = %d", resp.StatusCode)
+	}
+	teamKey, _ := decode(t, resp)["value"].(string)
+
+	resp = adminReq(t, h, http.MethodPost, "/admin/v1/keys", `{"name":"outsider","allowed_routes":["*"]}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create outsider key status = %d", resp.StatusCode)
+	}
+	outsiderKey, _ := decode(t, resp)["value"].(string)
+
+	keyReq := func(method, path, key, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, h.srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// A key outside the team cannot ask for that team's budget.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", outsiderKey,
+		`{"team":"eng","daily_budget_usd":40,"reason":"Team launch week traffic needs more headroom"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("outsider team request status = %d, want 403", resp.StatusCode)
+	}
+
+	// The same reason and budget rules apply to team requests.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", teamKey,
+		`{"team":"eng","daily_budget_usd":40,"reason":"short"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("team short reason status = %d, want 400", resp.StatusCode)
+	}
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", teamKey,
+		`{"team":"eng","monthly_budget_usd":150,"reason":"Team launch week traffic needs more headroom"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("team lower budget status = %d, want 400", resp.StatusCode)
+	}
+
+	// A valid team request from a key in that team.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", teamKey,
+		`{"team":"eng","daily_budget_usd":40,"monthly_budget_usd":400,"reason":"Team launch week traffic needs more headroom"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create team request status = %d", resp.StatusCode)
+	}
+	req1 := decode(t, resp)
+	id1, _ := req1["id"].(string)
+	if id1 == "" || req1["team"] != "eng" || req1["status"] != "pending" || req1["requested_by"] != "team-app" ||
+		req1["daily_budget_usd"] != 40.0 || req1["monthly_budget_usd"] != 400.0 {
+		t.Fatalf("created team request = %v", req1)
+	}
+	if _, hasKey := req1["key"]; hasKey {
+		t.Fatalf("team request must not set a key target: %v", req1)
+	}
+
+	// One pending request per team.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", teamKey,
+		`{"team":"eng","daily_budget_usd":60,"reason":"Another team request while the first is pending"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("second pending team request status = %d, want 409", resp.StatusCode)
+	}
+
+	// The team key sees the team request; usage reports its team for the console.
+	resp = keyReq(http.MethodGet, "/v1/budget-requests", teamKey, "")
+	mine := decode(t, resp)
+	if data, _ := mine["data"].([]any); len(data) != 1 {
+		t.Fatalf("own team requests = %v", mine)
+	}
+	resp = keyReq(http.MethodGet, "/v1/usage", teamKey, "")
+	usageOut := decode(t, resp)
+	if usageOut["team"] != "eng" {
+		t.Fatalf("usage team = %v, want eng", usageOut["team"])
+	}
+
+	// Admin list filters by team.
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/budget-requests?team=eng&status=pending", "")
+	pending := decode(t, resp)
+	if data, _ := pending["data"].([]any); len(data) != 1 {
+		t.Fatalf("pending team requests = %v", pending)
+	}
+
+	// Approve raises the team budgets and keeps other team settings.
+	resp = adminReq(t, h, http.MethodPost, "/admin/v1/budget-requests/"+id1+"/approve", `{"note":"Approved for launch"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve team request status = %d", resp.StatusCode)
+	}
+	approved := decode(t, resp)
+	if approved["status"] != "approved" || approved["reviewed_by"] != "admin" || approved["reviewed_at"] == nil || approved["review_note"] != "Approved for launch" {
+		t.Fatalf("approved team request = %v", approved)
+	}
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/teams/eng", "")
+	teamOut := decode(t, resp)
+	if teamOut["budget_usd"] != 40.0 || teamOut["monthly_budget_usd"] != 400.0 || teamOut["rate_limit_rpm"] != 100.0 {
+		t.Fatalf("team after approval = %v", teamOut)
+	}
+
+	// A reviewed team request cannot be approved again.
+	resp = adminReq(t, h, http.MethodPost, "/admin/v1/budget-requests/"+id1+"/approve", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("second approve status = %d, want 409", resp.StatusCode)
+	}
+
+	// Reject a second team request; the team budget stays the same.
+	resp = keyReq(http.MethodPost, "/v1/budget-requests", teamKey,
+		`{"team":"eng","monthly_budget_usd":500,"reason":"Quarter end campaign will double team traffic"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("second team request status = %d", resp.StatusCode)
+	}
+	id2, _ := decode(t, resp)["id"].(string)
+	resp = adminReq(t, h, http.MethodPost, "/admin/v1/budget-requests/"+id2+"/reject", `{"note":"Use the cache first"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reject team request status = %d", resp.StatusCode)
+	}
+	rejected := decode(t, resp)
+	if rejected["status"] != "rejected" || rejected["review_note"] != "Use the cache first" {
+		t.Fatalf("rejected team request = %v", rejected)
+	}
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/teams/eng", "")
+	teamOut = decode(t, resp)
+	if teamOut["monthly_budget_usd"] != 400.0 {
+		t.Fatalf("team after rejection = %v", teamOut)
+	}
+
+	// The team key still works after the team budget change.
+	chat := h.chat(t, teamKey, simpleBody("fast"))
+	if chat.StatusCode != http.StatusOK {
+		t.Fatalf("chat with team key status = %d", chat.StatusCode)
+	}
+	decode(t, chat)
+
+	// The audit log records the team approval with team and budgets.
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/audit?limit=20", "")
+	auditOut := decode(t, resp)
+	entries, _ := auditOut["data"].([]any)
+	found := false
+	for _, e := range entries {
+		ent, _ := e.(map[string]any)
+		detail, _ := ent["detail"].(string)
+		if ent["action"] == "approve" && ent["kind"] == "budget_request" && ent["name"] == id1 && strings.Contains(detail, "team=eng") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("team approve audit entry missing: %v", auditOut)
+	}
+}
+
 func TestAdminAuditLog(t *testing.T) {
 	h := newHarness(t, func(c *config.Config) { c.Admin.Key = "admin-secret" })
 

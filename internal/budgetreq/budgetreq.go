@@ -20,10 +20,13 @@ const (
 	StatusRejected = "rejected"
 )
 
-// Request is one budget increase request for a virtual key.
+// Request is one budget increase request for a virtual key or a team. Key is
+// set for a key request and Team is set for a team request.
 type Request struct {
 	ID                      string     `json:"id"`
-	Key                     string     `json:"key"`
+	Key                     string     `json:"key,omitempty"`
+	Team                    string     `json:"team,omitempty"`
+	RequestedBy             string     `json:"requested_by,omitempty"`
 	CurrentDailyBudgetUSD   float64    `json:"current_daily_budget_usd"`
 	CurrentMonthlyBudgetUSD float64    `json:"current_monthly_budget_usd"`
 	DailyBudgetUSD          float64    `json:"daily_budget_usd,omitempty"`
@@ -39,15 +42,20 @@ type Request struct {
 type Store interface {
 	Create(ctx context.Context, req Request) error
 	Get(ctx context.Context, id string) (Request, bool, error)
-	List(ctx context.Context, key, status string) ([]Request, error)
+	// List returns requests filtered by target key and/or team and by status.
+	// When key or team is set, a request matches if it is for that key or
+	// that team.
+	List(ctx context.Context, key, team, status string) ([]Request, error)
 	Update(ctx context.Context, req Request) error
 }
 
-func filter(list []Request, key, status string) []Request {
+func filter(list []Request, key, team, status string) []Request {
 	out := make([]Request, 0, len(list))
 	for _, r := range list {
-		if key != "" && r.Key != key {
-			continue
+		if key != "" || team != "" {
+			if !((key != "" && r.Key == key) || (team != "" && r.Team == team)) {
+				continue
+			}
 		}
 		if status != "" && r.Status != status {
 			continue
@@ -93,14 +101,14 @@ func (m *Memory) Get(_ context.Context, id string) (Request, bool, error) {
 	return r, ok, nil
 }
 
-func (m *Memory) List(_ context.Context, key, status string) ([]Request, error) {
+func (m *Memory) List(_ context.Context, key, team, status string) ([]Request, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	list := make([]Request, 0, len(m.requests))
 	for _, r := range m.requests {
 		list = append(list, r)
 	}
-	return filter(list, key, status), nil
+	return filter(list, key, team, status), nil
 }
 
 func (m *Memory) Update(_ context.Context, req Request) error {
@@ -153,7 +161,7 @@ func (r *Redis) Get(ctx context.Context, id string) (Request, bool, error) {
 	return req, true, nil
 }
 
-func (r *Redis) List(ctx context.Context, key, status string) ([]Request, error) {
+func (r *Redis) List(ctx context.Context, key, team, status string) ([]Request, error) {
 	all, err := r.client.HGetAll(ctx, r.key).Result()
 	if err != nil {
 		return nil, err
@@ -165,7 +173,7 @@ func (r *Redis) List(ctx context.Context, key, status string) ([]Request, error)
 			list = append(list, req)
 		}
 	}
-	return filter(list, key, status), nil
+	return filter(list, key, team, status), nil
 }
 
 func (r *Redis) Update(ctx context.Context, req Request) error {

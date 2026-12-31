@@ -38,6 +38,7 @@ type DayStat struct {
 
 type Summary struct {
 	Key              string    `json:"key"`
+	Team             string    `json:"team,omitempty"`
 	BudgetUSD        float64   `json:"budget_usd"`
 	MonthlyBudgetUSD float64   `json:"monthly_budget_usd"`
 	SpentToday       float64   `json:"spent_today"`

@@ -32,8 +32,8 @@ it costs no tokens.
 | Caching | Exact match on model, messages and sampling parameters. Optional semantic match finds a stored answer for a close prompt on the same model: by text similarity, or by embedding vectors (cosine similarity) when `cache.semantic_model` names an embedding model. Redis when `redis.addr` is set, else a bounded in-process LRU. Only non-streaming, low-temperature requests with no tools are cached. Cache hits cost 0 USD. |
 | Guardrails | Input size limit, PII and secret detection (email, phone, SSN, card with Luhn check, API keys, private keys) with redact or block, prompt injection heuristics, output redaction and output policy patterns. Redaction happens before the cache key is computed. Streamed replies are checked too: matching text is redacted, and an output policy match stops the stream with an SSE error event. |
 | Cost | Price table per model in USD per million tokens. Provider usage is used when present, otherwise a ~4 characters per token estimate. Spend is kept per key, per day, per model. |
-| Cost controls | Daily and monthly USD budgets per key and per team. Before a chat call, the gateway estimates the worst-case cost (prompt tokens with a safety margin plus the output limit) and lowers `max_tokens` to fit the remaining budget. The reserved amount is held for the request in flight, so parallel requests cannot spend the same budget. A key that reaches its daily or monthly budget gets 402. Keys can request a budget increase with a reason; an admin approves or rejects the request. The default output limit is `budget.default_max_output_tokens` (4096). |
-| Governance | Gateway keys from `config.yaml` plus virtual keys and teams made at run time through `POST /admin/v1/keys` and `/admin/v1/teams` (memory, or Redis when set). Virtual key values are stored as SHA-256 hashes and compared in constant time, so plain text keys are not kept; a new key value is returned once at creation. A key can carry `expires_at`; an expired key gets 401. Old plain text virtual keys in Redis are migrated to hashes at startup. Daily and monthly USD budgets per key and per team (402), per-key or per-team token bucket rate limits (429) and allowed routes or models (403). A virtual key can request a higher daily or monthly budget with a required reason (`POST /v1/budget-requests`); an admin lists pending requests and approves or rejects them, and an approval updates the key budget. With Redis, limits and budget requests are shared across instances. |
+| Cost controls | Daily and monthly USD budgets per key and per team. Before a chat call, the gateway estimates the worst-case cost (prompt tokens with a safety margin plus the output limit) and lowers `max_tokens` to fit the remaining budget. The reserved amount is held for the request in flight, so parallel requests cannot spend the same budget. A key or team that reaches its daily or monthly budget gets 402. Keys can request a budget increase for themselves or their team with a reason; an admin approves or rejects the request. The default output limit is `budget.default_max_output_tokens` (4096). |
+| Governance | Gateway keys from `config.yaml` plus virtual keys and teams made at run time through `POST /admin/v1/keys` and `/admin/v1/teams` (memory, or Redis when set). Virtual key values are stored as SHA-256 hashes and compared in constant time, so plain text keys are not kept; a new key value is returned once at creation. A key can carry `expires_at`; an expired key gets 401. Old plain text virtual keys in Redis are migrated to hashes at startup. Daily and monthly USD budgets per key and per team (402), per-key or per-team token bucket rate limits (429) and allowed routes or models (403). A virtual key can request a higher daily or monthly budget for itself or its team with a required reason (`POST /v1/budget-requests`); an admin lists pending requests and approves or rejects them, and an approval updates the key or team budget. With Redis, limits and budget requests are shared across instances. |
 | Admin API | `/admin/v1/keys`, `/admin/v1/teams`, `/admin/v1/budget-requests`, `/admin/v1/audit`, `/admin/v1/reload`, `/admin/v1/cluster`, `/admin/v1/mcp`, `/admin/v1/plugins`. Auth is the admin key (`admin.key` or `ADMIN_KEY`) or an admin OIDC session. Keys can be disabled, updated or deleted without a restart. `/admin/v1/audit` lists recent key, team, budget request and config changes (memory, or Redis when set). |
 | SSO | OIDC login (`/auth/login`, `/auth/callback`) with discovery, code exchange, RS256 ID token and JWKS check, domain or email allowlists, admin emails, and an HMAC-signed session cookie. |
 | MCP | MCP servers over streamable HTTP (`mcp.servers`). Their tools are added to non-streaming chat requests. Tool calls to MCP tools run in a loop up to `mcp.max_iterations`, and the final answer goes back to the client. |
@@ -347,7 +347,19 @@ curl -sS -X POST http://127.0.0.1:8080/v1/budget-requests \
 A key must give a reason of at least 10 characters and can have only one
 pending request. The new value must be higher than the current budget; leave a
 field out or set it to 0 to keep that budget unchanged. Only virtual keys can
-send requests. An admin sees the requests and decides:
+send key requests. To ask for a higher team budget, add `"team": "eng"` to the
+body. The calling key must belong to that team, and a team can have only one
+pending request.
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/budget-requests \
+  -H 'Authorization: Bearer <virtual key in team eng>' \
+  -H 'Content-Type: application/json' \
+  -d '{"team":"eng","daily_budget_usd":100,"monthly_budget_usd":1000,"reason":"Team launch week traffic needs more headroom"}'
+```
+
+An admin sees the requests and decides. Use `?team=eng` or `?key=app` with
+`status` to filter the admin list:
 
 ```bash
 curl -sS http://127.0.0.1:8080/admin/v1/budget-requests?status=pending -H "Authorization: Bearer $ADMIN_KEY"
@@ -361,9 +373,9 @@ curl -sS -X POST http://127.0.0.1:8080/admin/v1/budget-requests/<id>/reject \
   -d '{"note":"Use the cache first"}'
 ```
 
-Approval updates the key budget at once. The key owner can list their own
-requests with `GET /v1/budget-requests`. Every request, approval and rejection
-is added to the audit log.
+Approval updates the key or team budget at once. A key can list its own
+requests and its team requests with `GET /v1/budget-requests`. Every request,
+approval and rejection is added to the audit log.
 
 In Redis, virtual keys use two hashes: `gw:keystore:keys` (name -> key JSON
 with `value_hash`) and `gw:keystore:values` (value hash -> name). At startup,
@@ -646,8 +658,9 @@ Converse endpoint, including budget-capped `maxTokens` and a 402 before the
 Bedrock call), hard budget checks (max_tokens cap, default output cap,
 unlimited keys, blocked requests and in-flight budget reservation for parallel
 requests, monthly limits and monthly output caps), budget increase requests
-(required reason, validation, one pending request per key, admin approve and
-reject, key budget update and audit entries, memory and Redis stores), streaming
+for keys and teams (required reason, validation, one pending request per key or
+team, team membership check, admin approve and reject, key and team budget
+update, audit entries, memory and Redis stores), streaming
 output guardrails, embedding-based semantic cache and the Responses API drop-in.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
@@ -685,9 +698,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
   per process: with Redis and several gateway instances, spend is shared but a
   short burst can still pass the check on two instances at the same time.
   Embedding, image and audio calls check only the spend so far. A budget
-  request can only raise a budget. A virtual key can have one pending request
-  at a time. Config keys need a config edit instead. Month and day limits use
-  UTC.
+  request can only raise a budget. A virtual key and a team can each have one
+  pending request at a time. A team request needs a key that belongs to that
+  team. Config keys need a config edit instead. Month and day limits use UTC.
 - Config reload does not change `server` (listen address, timeouts, log level),
   `redis`, `oidc` or `cluster` settings. Restart the gateway for those.
 - The Bedrock provider handles text content and function tools only. Images,

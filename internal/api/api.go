@@ -167,6 +167,7 @@ func (a *API) usage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "usage_error", "server_error", "cannot read usage: "+err.Error())
 		return
 	}
+	s.Team = p.Team
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(s)
 }
