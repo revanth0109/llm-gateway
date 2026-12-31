@@ -34,6 +34,11 @@ type harness struct {
 
 func newHarness(t *testing.T, mutate func(*config.Config)) *harness {
 	t.Helper()
+	return newHarnessWithServices(t, mutate, api.Services{})
+}
+
+func newHarnessWithServices(t *testing.T, mutate func(*config.Config), svc api.Services) *harness {
+	t.Helper()
 	cfg := config.Default()
 	cfg.Providers = map[string]config.ProviderConfig{
 		"mock":   {Type: "mock", ReplyPrefix: "pong"},
@@ -87,7 +92,7 @@ func newHarness(t *testing.T, mutate func(*config.Config)) *harness {
 		Telemetry: tel,
 		Log:       log,
 	})
-	srv := httptest.NewServer(api.New(gw, cfg, tel, log, api.Services{}))
+	srv := httptest.NewServer(api.New(gw, cfg, tel, log, svc))
 	t.Cleanup(srv.Close)
 	return &harness{srv: srv, cfg: cfg, store: store, gw: gw}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -36,23 +37,28 @@ type DayStat struct {
 }
 
 type Summary struct {
-	Key        string    `json:"key"`
-	BudgetUSD  float64   `json:"budget_usd"`
-	SpentToday float64   `json:"spent_today"`
-	TotalCost  float64   `json:"total_cost_usd"`
-	Requests   int       `json:"total_requests"`
-	Days       []DayStat `json:"days"`
-	Recent     []Record  `json:"recent,omitempty"`
+	Key              string    `json:"key"`
+	Team             string    `json:"team,omitempty"`
+	BudgetUSD        float64   `json:"budget_usd"`
+	MonthlyBudgetUSD float64   `json:"monthly_budget_usd"`
+	SpentToday       float64   `json:"spent_today"`
+	SpentMonth       float64   `json:"spent_month"`
+	TotalCost        float64   `json:"total_cost_usd"`
+	Requests         int       `json:"total_requests"`
+	Days             []DayStat `json:"days"`
+	Recent           []Record  `json:"recent,omitempty"`
 }
 
 type Store interface {
 	Add(ctx context.Context, rec Record) error
 	SpentOn(ctx context.Context, key string, day time.Time) (float64, error)
+	SpentMonth(ctx context.Context, key string, month time.Time) (float64, error)
 	Summary(ctx context.Context, key string, days int) (Summary, error)
 	Logs(ctx context.Context, key string, limit int) ([]Record, error)
 }
 
-func DayKey(t time.Time) string { return t.UTC().Format("2006-01-02") }
+func DayKey(t time.Time) string   { return t.UTC().Format("2006-01-02") }
+func MonthKey(t time.Time) string { return t.UTC().Format("2006-01") }
 
 func mergeRecord(stat *DayStat, rec Record) {
 	if stat.CostByModel == nil {
@@ -125,6 +131,23 @@ func (m *Memory) SpentOn(_ context.Context, key string, day time.Time) (float64,
 	return 0, nil
 }
 
+// SpentMonth returns the total cost of a key in a UTC month.
+func (m *Memory) SpentMonth(_ context.Context, key string, month time.Time) (float64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.spentMonthLocked(key, MonthKey(month)), nil
+}
+
+func (m *Memory) spentMonthLocked(key, month string) float64 {
+	total := 0.0
+	for day, st := range m.days[key] {
+		if strings.HasPrefix(day, month) {
+			total += st.CostUSD
+		}
+	}
+	return total
+}
+
 // clampLimit keeps a log limit between 1 and 100, default 50.
 func clampLimit(limit int) int {
 	if limit <= 0 {
@@ -171,7 +194,9 @@ func (m *Memory) Summary(_ context.Context, key string, days int) (Summary, erro
 		out.Requests += st.Requests
 	}
 	sortDays(out.Days)
-	out.SpentToday = out.totalFor(DayKey(time.Now()))
+	now := time.Now()
+	out.SpentToday = out.totalFor(DayKey(now))
+	out.SpentMonth = m.spentMonthLocked(key, MonthKey(now))
 	return out, nil
 }
 

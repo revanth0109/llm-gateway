@@ -23,6 +23,7 @@ cache:
   semantic_enabled: true   # also match reworded prompts by text similarity
   semantic_threshold: 0.75 # 0..1; higher means closer prompts are needed
   semantic_max_entries: 500
+  semantic_model: ""      # optional model with kind: embedding for vector matching (e.g. mock-embed); empty uses text similarity
 
 guardrails:
   enabled: true
@@ -33,6 +34,11 @@ guardrails:
   redact_output: true
   blocked_input_patterns: []
   blocked_output_patterns: []
+
+budget:
+  # Cap max_tokens for keys with a daily budget when the request sets no
+  # output limit. Larger requests are lowered to fit the remaining budget.
+  default_max_output_tokens: 4096
 
 routing:
   default: fast
@@ -62,6 +68,7 @@ providers:
   bedrock:
     type: bedrock
     region: us-east-1        # Bedrock region; credentials come from the standard AWS chain (env vars, profile, IAM role)
+    # base_url: https://bedrock-runtime.us-east-1.amazonaws.com   # optional custom endpoint
     timeout: 120s
   anthropic:
     type: anthropic
@@ -186,9 +193,17 @@ routes:
 keys:
   - name: dev
     value: "sk-gw-dev-0001"
-    budget_usd: 5.00        # daily budget in USD, 0 means unlimited
+    budget_usd: 5.00            # daily budget in USD, 0 means unlimited
+    monthly_budget_usd: 50.00   # monthly budget in USD, 0 means unlimited
     rate_limit_rpm: 120
     allowed_routes: ["*"]
+  # To cap Bedrock spend, allow only the Bedrock route and set daily and
+  # monthly budgets:
+  # - name: bedrock-app
+  #   value: "sk-gw-bedrock-0001"
+  #   budget_usd: 5.00
+  #   monthly_budget_usd: 100.00
+  #   allowed_routes: [bedrock]
 
 # Admin API for virtual keys and teams. Any non-empty key turns admin on.
 # The admin key can be set here or through admin.key_env.

@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -74,6 +76,12 @@ type Gateway struct {
 	limiter   ratelimit.Limiter
 	log       *slog.Logger
 	now       func() time.Time
+
+	// reserveMu guards reserved, the worst-case USD cost of requests that
+	// passed the budget check and have not finished yet. Keys are key names
+	// and "team:<name>" for teams.
+	reserveMu sync.Mutex
+	reserved  map[string]float64
 }
 
 func New(d Deps) *Gateway {
@@ -106,6 +114,7 @@ func New(d Deps) *Gateway {
 		limiter:   d.Limiter,
 		log:       d.Log,
 		now:       time.Now,
+		reserved:  map[string]float64{},
 	}
 	for _, k := range d.Config.Keys {
 		g.keys = append(g.keys, configKey{hash: keystore.HashValue(k.Value), cfg: k})
@@ -131,12 +140,14 @@ func RequestIDFrom(ctx context.Context) string {
 
 // Principal is the authenticated gateway key of a request.
 type Principal struct {
-	Name          string
-	Team          string
-	BudgetUSD     float64
-	TeamBudgetUSD float64
-	RateLimitRPM  int
-	AllowedRoutes []string
+	Name                 string
+	Team                 string
+	BudgetUSD            float64
+	MonthlyBudgetUSD     float64
+	TeamBudgetUSD        float64
+	TeamMonthlyBudgetUSD float64
+	RateLimitRPM         int
+	AllowedRoutes        []string
 }
 
 func WithPrincipal(ctx context.Context, p Principal) context.Context {
@@ -156,11 +167,11 @@ func (g *Gateway) Authenticate(ctx context.Context, token string) (Principal, bo
 	token = strings.TrimPrefix(token, "Bearer ")
 	if token != "" {
 		if k, ok := g.configKey(keystore.HashValue(token)); ok {
-			return g.principal(ctx, k.cfg.Name, k.cfg.Team, k.cfg.BudgetUSD, k.cfg.RateLimitRPM, k.cfg.AllowedRoutes), true
+			return g.principal(ctx, k.cfg.Name, k.cfg.Team, k.cfg.BudgetUSD, k.cfg.MonthlyBudgetUSD, k.cfg.RateLimitRPM, k.cfg.AllowedRoutes), true
 		}
 		if g.keysStore != nil {
-			if k, ok, err := g.keysStore.GetKey(ctx, token); err == nil && ok && !k.Disabled {
-				return g.principal(ctx, k.Name, k.Team, k.BudgetUSD, k.RateLimitRPM, k.AllowedRoutes), true
+			if k, ok, err := g.keysStore.GetKey(ctx, token); err == nil && ok && !k.Disabled && !k.Expired(g.now()) {
+				return g.principal(ctx, k.Name, k.Team, k.BudgetUSD, k.MonthlyBudgetUSD, k.RateLimitRPM, k.AllowedRoutes), true
 			}
 		}
 	}
@@ -183,11 +194,12 @@ func (g *Gateway) configKey(hash string) (configKey, bool) {
 	return found, ok
 }
 
-func (g *Gateway) principal(ctx context.Context, name, team string, budget float64, rpm int, routes []string) Principal {
-	p := Principal{Name: name, Team: team, BudgetUSD: budget, RateLimitRPM: rpm, AllowedRoutes: routes}
+func (g *Gateway) principal(ctx context.Context, name, team string, budget, monthly float64, rpm int, routes []string) Principal {
+	p := Principal{Name: name, Team: team, BudgetUSD: budget, MonthlyBudgetUSD: monthly, RateLimitRPM: rpm, AllowedRoutes: routes}
 	if team != "" && g.keysStore != nil {
 		if t, ok, err := g.keysStore.GetTeam(ctx, team); err == nil && ok {
 			p.TeamBudgetUSD = t.BudgetUSD
+			p.TeamMonthlyBudgetUSD = t.MonthlyBudgetUSD
 			if p.RateLimitRPM == 0 {
 				p.RateLimitRPM = t.RateLimitRPM
 			}
@@ -240,6 +252,17 @@ func (g *Gateway) Summary(ctx context.Context, key string, days int) (usage.Summ
 	for _, k := range g.cfg.Keys {
 		if k.Name == key {
 			s.BudgetUSD = k.BudgetUSD
+			s.MonthlyBudgetUSD = k.MonthlyBudgetUSD
+		}
+	}
+	if g.keysStore != nil {
+		if keys, err := g.keysStore.ListKeys(ctx); err == nil {
+			for _, k := range keys {
+				if k.Name == key {
+					s.BudgetUSD = k.BudgetUSD
+					s.MonthlyBudgetUSD = k.MonthlyBudgetUSD
+				}
+			}
 		}
 	}
 	return s, nil
@@ -366,20 +389,8 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Budget check before any paid work.
-	if msg, over := g.budgetBlocked(ctx, principal); over {
-		g.writeError(w, http.StatusPaymentRequired, "budget_exceeded", "insufficient_quota", msg)
-		finish(http.StatusPaymentRequired, "bypass", nil)
-		return
-	}
-
-	input, blocked, findings := g.checkInput(&req)
-	for _, f := range findings {
-		g.tel.Guardrail.Add(ctx, int64(f.Count), metricOpts([]attribute.KeyValue{
-			attribute.String("gateway.guardrail.stage", "input"),
-			attribute.String("gateway.guardrail.type", f.Type),
-		}))
-	}
+	blocked, findings := g.checkInput(&req)
+	g.recordFindings(ctx, "input", findings)
 	if blocked != "" {
 		span.SetStatus(codes.Error, "guardrail blocked input")
 		g.writeError(w, http.StatusBadRequest, "guardrail_violation", "invalid_request_error", blocked)
@@ -419,9 +430,22 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Budget check before any paid work. With a daily budget, max_tokens is
+	// capped so the worst-case cost of this request fits the budget, and the
+	// amount is reserved until the request ends.
+	reservation, budgetMsg := g.planBudget(ctx, principal, targets, promptTokens, &req)
+	if budgetMsg != "" {
+		span.SetStatus(codes.Error, "budget exceeded")
+		g.writeError(w, http.StatusPaymentRequired, "budget_exceeded", "insufficient_quota", budgetMsg)
+		finish(http.StatusPaymentRequired, "bypass", nil)
+		return
+	}
+	defer reservation.release()
+
 	cacheable := g.cacheable(&req)
 	cacheState := "bypass"
 	var cacheKey string
+	var semanticVec []float32
 	if cacheable {
 		cacheKey, err = cache.Key(struct {
 			Version   int             `json:"v"`
@@ -472,9 +496,26 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		g.tel.CacheHits.Add(ctx, 1, metricOpts([]attribute.KeyValue{attribute.String("gateway.cache.result", "miss")}))
 		// Semantic cache: find a stored answer for a close prompt on the same model.
+		// With cache.semantic_model set, compare embedding vectors and fall back
+		// to text similarity when the embedding call fails. The vector is reused
+		// when the answer is stored, so each request embeds its prompt once.
 		if g.semantic != nil {
-			if raw, hit := g.semantic.Lookup(req.Model, promptText, g.cfg.Cache.SemanticThreshold); hit && serveCached("semantic", raw) {
-				return
+			useVector := false
+			if g.cfg.Cache.SemanticModel != "" {
+				if vec, ok := g.promptVector(ctx, promptText); ok {
+					semanticVec = vec
+					useVector = true
+					if vc, ok := g.semantic.(cache.VectorCache); ok {
+						if raw, hit := vc.LookupVector(req.Model, vec, g.cfg.Cache.SemanticThreshold); hit && serveCached("semantic", raw) {
+							return
+						}
+					}
+				}
+			}
+			if !useVector {
+				if raw, hit := g.semantic.Lookup(req.Model, promptText, g.cfg.Cache.SemanticThreshold); hit && serveCached("semantic", raw) {
+					return
+				}
 			}
 		}
 		cacheState = "miss"
@@ -556,7 +597,7 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 				res.Usage.CompletionTokens += extraOut
 				res.Usage.TotalTokens = res.Usage.PromptTokens + res.Usage.CompletionTokens
 			}
-			g.complete(w, ctx, &req, res, route.Name, target, promptTokens, cacheable, cacheKey, cacheState, used, finish, span, blockedFindings(findings))
+			g.complete(w, ctx, &req, res, route.Name, target, promptTokens, cacheable, cacheKey, cacheState, semanticVec, used, finish, span)
 			return
 		}
 		if nextRound {
@@ -585,7 +626,6 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		g.writeError(w, status, code, "upstream_error", msg)
 		finish(status, cacheState, &usage.Record{Model: targets[0].Key, Provider: targets[0].Provider})
-		_ = input
 		return
 	}
 }
@@ -683,32 +723,213 @@ func (g *Gateway) runMCPRound(ctx context.Context, req *llm.ChatRequest, res *pr
 	return in, out
 }
 
-// budgetBlocked reports why a principal cannot spend more today.
+// budgetBlocked reports why a principal cannot spend more today or this month.
+// Non-chat calls use it; chat calls use planBudget for the same limits.
 func (g *Gateway) budgetBlocked(ctx context.Context, p Principal) (string, bool) {
 	today := g.now()
-	if p.BudgetUSD > 0 {
-		spent, err := g.usage.SpentOn(ctx, p.Name, today)
+	check := func(key, label string, limit float64, monthly bool) (string, bool) {
+		if limit <= 0 {
+			return "", false
+		}
+		var spent float64
+		var err error
+		if monthly {
+			spent, err = g.usage.SpentMonth(ctx, key, today)
+		} else {
+			spent, err = g.usage.SpentOn(ctx, key, today)
+		}
 		if err != nil {
-			g.log.Warn("read spend", "err", err)
+			g.log.Warn("read spend", "key", key, "monthly", monthly, "err", err)
+			return "", false
 		}
-		if spent >= p.BudgetUSD {
-			return fmt.Sprintf("daily budget of %.2f USD is used up (spent %.4f USD today)", p.BudgetUSD, spent), true
+		if spent >= limit {
+			when := "today"
+			if monthly {
+				when = "this month"
+			}
+			return fmt.Sprintf("%s of %.2f USD is used up (spent %.4f USD %s)", label, limit, spent, when), true
 		}
+		return "", false
 	}
-	if p.Team != "" && p.TeamBudgetUSD > 0 {
-		spent, err := g.usage.SpentOn(ctx, "team:"+p.Team, today)
-		if err == nil && spent >= p.TeamBudgetUSD {
-			return fmt.Sprintf("daily team budget of %.2f USD is used up (spent %.4f USD today)", p.TeamBudgetUSD, spent), true
+	if msg, over := check(p.Name, "daily budget", p.BudgetUSD, false); over {
+		return msg, true
+	}
+	if msg, over := check(p.Name, "monthly budget", p.MonthlyBudgetUSD, true); over {
+		return msg, true
+	}
+	if p.Team != "" {
+		if msg, over := check("team:"+p.Team, "daily team budget", p.TeamBudgetUSD, false); over {
+			return msg, true
+		}
+		if msg, over := check("team:"+p.Team, "monthly team budget", p.TeamMonthlyBudgetUSD, true); over {
+			return msg, true
 		}
 	}
 	return "", false
 }
 
+// budgetReservation is the worst-case cost of a request in flight. release
+// frees the amount after usage is recorded, so spend and reservation never
+// both count or both disappear.
+type budgetReservation struct {
+	g      *Gateway
+	key    string
+	team   string
+	amount float64
+	once   sync.Once
+}
+
+func (r *budgetReservation) release() {
+	if r == nil || r.g == nil {
+		return
+	}
+	r.once.Do(func() {
+		g := r.g
+		g.reserveMu.Lock()
+		defer g.reserveMu.Unlock()
+		g.releaseLocked(r.key, r.amount)
+		if r.team != "" {
+			g.releaseLocked("team:"+r.team, r.amount)
+		}
+	})
+}
+
+func (g *Gateway) releaseLocked(name string, amount float64) {
+	left := g.reserved[name] - amount
+	if left <= 1e-12 {
+		delete(g.reserved, name)
+		return
+	}
+	g.reserved[name] = left
+}
+
+// planBudget enforces the daily and monthly USD budgets before a paid chat
+// call. It reads spend and in-flight reservations, caps max_tokens so the
+// worst-case cost of the request fits in the remaining budget, and reserves
+// that cost until the request ends. A nil reservation means no budget applies.
+func (g *Gateway) planBudget(ctx context.Context, p Principal, targets []router.Target, promptTokens int, req *llm.ChatRequest) (*budgetReservation, string) {
+	teamLimited := p.Team != "" && (p.TeamBudgetUSD > 0 || p.TeamMonthlyBudgetUSD > 0)
+	if p.BudgetUSD <= 0 && p.MonthlyBudgetUSD <= 0 && !teamLimited {
+		return nil, ""
+	}
+	// The prompt token estimate is rough, so use a safety margin of 2x + 16
+	// tokens for the input cost of the request.
+	inTokens := promptTokens*2 + 16
+	inPrice, outPrice := 0.0, 0.0
+	for _, t := range targets {
+		if t.InputPrice > inPrice {
+			inPrice = t.InputPrice
+		}
+		if t.OutputPrice > outPrice {
+			outPrice = t.OutputPrice
+		}
+	}
+	inputCost := float64(inTokens) / 1e6 * inPrice
+	today := g.now()
+
+	g.reserveMu.Lock()
+	defer g.reserveMu.Unlock()
+	type limitCheck struct {
+		key     string
+		label   string
+		limit   float64
+		monthly bool
+	}
+	checks := []limitCheck{
+		{p.Name, "daily budget", p.BudgetUSD, false},
+		{p.Name, "monthly budget", p.MonthlyBudgetUSD, true},
+	}
+	if p.Team != "" {
+		checks = append(checks,
+			limitCheck{"team:" + p.Team, "daily team budget", p.TeamBudgetUSD, false},
+			limitCheck{"team:" + p.Team, "monthly team budget", p.TeamMonthlyBudgetUSD, true},
+		)
+	}
+	remaining, limitName, limited := 0.0, "", false
+	for _, c := range checks {
+		if c.limit <= 0 {
+			continue
+		}
+		var spent float64
+		var err error
+		if c.monthly {
+			spent, err = g.usage.SpentMonth(ctx, c.key, today)
+		} else {
+			spent, err = g.usage.SpentOn(ctx, c.key, today)
+		}
+		if err != nil {
+			g.log.Warn("read spend", "key", c.key, "monthly", c.monthly, "err", err)
+		}
+		when := "today"
+		if c.monthly {
+			when = "this month"
+		}
+		if spent >= c.limit {
+			return nil, fmt.Sprintf("%s of %.2f USD is used up (spent %.4f USD %s)", c.label, c.limit, spent, when)
+		}
+		reserved := g.reserved[c.key]
+		left := c.limit - spent - reserved
+		if left <= 0 {
+			return nil, fmt.Sprintf("%s of %.2f USD is in use by requests in progress (spent %.4f USD %s, %.4f USD reserved)", c.label, c.limit, spent, when, reserved)
+		}
+		if !limited || left < remaining {
+			remaining, limitName, limited = left, c.label, true
+		}
+	}
+	if !limited {
+		return nil, ""
+	}
+
+	if inputCost >= remaining {
+		return nil, fmt.Sprintf("request would exceed the %s: estimated input cost is %.6f USD, remaining budget is %.6f USD", limitName, inputCost, remaining)
+	}
+	desired := req.MaxOutputTokens()
+	implicit := desired <= 0
+	if implicit {
+		desired = g.cfg.Budget.DefaultMaxOutputTokens
+		if desired <= 0 {
+			desired = 4096
+		}
+	}
+	limit := desired
+	if outPrice > 0 {
+		affordable := int(math.Floor((remaining - inputCost) / outPrice * 1e6))
+		if affordable < 1 {
+			return nil, fmt.Sprintf("request would exceed the %s: %.6f USD is left, not enough for one output token", limitName, remaining)
+		}
+		if limit > affordable {
+			limit = affordable
+		}
+	}
+	setOutputLimit(req, limit, implicit)
+	amount := inputCost + float64(limit)/1e6*outPrice
+	g.reserved[p.Name] += amount
+	r := &budgetReservation{g: g, key: p.Name, amount: amount}
+	if p.Team != "" && teamLimited {
+		r.team = p.Team
+		g.reserved["team:"+p.Team] += amount
+	}
+	return r, ""
+}
+
+// setOutputLimit writes the capped output token limit on the request. An
+// explicit client limit is only lowered; a missing limit becomes max_tokens.
+func setOutputLimit(req *llm.ChatRequest, limit int, implicit bool) {
+	if !implicit && req.MaxOutputTokens() <= limit {
+		return
+	}
+	if req.MaxCompletionTokens != nil {
+		req.MaxCompletionTokens = &limit
+		return
+	}
+	req.MaxTokens = &limit
+}
+
 // checkInput applies guardrails to every message. Returned findings are for
 // metrics; blocked is non-empty when the request must stop.
-func (g *Gateway) checkInput(req *llm.ChatRequest) (string, string, []guardrails.Finding) {
+func (g *Gateway) checkInput(req *llm.ChatRequest) (string, []guardrails.Finding) {
 	if g.guard == nil {
-		return req.PromptText(), "", nil
+		return "", nil
 	}
 	var findings []guardrails.Finding
 	blocked := ""
@@ -728,14 +949,13 @@ func (g *Gateway) checkInput(req *llm.ChatRequest) (string, string, []guardrails
 			m.Content, _ = json.Marshal(res.Text)
 		}
 	}
-	return req.PromptText(), blocked, findings
+	return blocked, findings
 }
-
-func blockedFindings(f []guardrails.Finding) []guardrails.Finding { return f }
 
 func (g *Gateway) complete(w http.ResponseWriter, ctx context.Context, req *llm.ChatRequest,
 	res *provider.Result, routeName string, target router.Target, promptTokens int,
-	cacheable bool, cacheKey, cacheState string, attempts int, finish func(int, string, *usage.Record), span trace.Span, _ []guardrails.Finding) {
+	cacheable bool, cacheKey, cacheState string, semanticVec []float32, attempts int,
+	finish func(int, string, *usage.Record), span trace.Span) {
 
 	resp := res.Response
 	if resp == nil {
@@ -747,12 +967,7 @@ func (g *Gateway) complete(w http.ResponseWriter, ctx context.Context, req *llm.
 	if g.guard != nil {
 		text := resp.Text()
 		out := g.guard.InspectOutput(text)
-		for _, f := range out.Findings {
-			g.tel.Guardrail.Add(ctx, int64(f.Count), metricOpts([]attribute.KeyValue{
-				attribute.String("gateway.guardrail.stage", "output"),
-				attribute.String("gateway.guardrail.type", f.Type),
-			}))
-		}
+		g.recordFindings(ctx, "output", out.Findings)
 		if out.Blocked {
 			span.SetStatus(codes.Error, "guardrail blocked output")
 			g.writeError(w, http.StatusBadGateway, "output_blocked", "guardrail_error", "the model response was blocked by an output policy")
@@ -790,7 +1005,13 @@ func (g *Gateway) complete(w http.ResponseWriter, ctx context.Context, req *llm.
 				g.log.Warn("cache write", "err", err)
 			}
 			if g.semantic != nil {
-				g.semantic.Store(cacheKey, req.Model, req.PromptText(), raw, g.cfg.Cache.TTL.Duration)
+				if len(semanticVec) > 0 {
+					if vc, ok := g.semantic.(cache.VectorCache); ok {
+						vc.StoreVector(cacheKey, req.Model, semanticVec, raw, g.cfg.Cache.TTL.Duration)
+					}
+				} else {
+					g.semantic.Store(cacheKey, req.Model, req.PromptText(), raw, g.cfg.Cache.TTL.Duration)
+				}
 			}
 		}
 	}
@@ -819,20 +1040,11 @@ func (g *Gateway) stream(w http.ResponseWriter, ctx context.Context, req *llm.Ch
 	var usageOut *llm.Usage
 	var text strings.Builder
 	clientGone := false
+	outputBlocked := false
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
-		if _, err := w.Write(append(line, '\n')); err != nil {
-			clientGone = true
-			break
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		if data, ok := bytes.CutPrefix(line, []byte("data: ")); ok {
-			if bytes.Equal(data, []byte("[DONE]")) {
-				continue
-			}
+		if data, ok := bytes.CutPrefix(line, []byte("data: ")); ok && !bytes.Equal(data, []byte("[DONE]")) {
 			var chunk struct {
 				Usage   *llm.Usage   `json:"usage"`
 				Choices []llm.Choice `json:"choices"`
@@ -841,12 +1053,43 @@ func (g *Gateway) stream(w http.ResponseWriter, ctx context.Context, req *llm.Ch
 				if chunk.Usage != nil && chunk.Usage.TotalTokens > 0 {
 					usageOut = chunk.Usage
 				}
+				delta := ""
 				for _, c := range chunk.Choices {
 					if c.Delta != nil {
-						text.WriteString(c.Delta.Text())
+						delta += c.Delta.Text()
 					}
 				}
+				if delta != "" && g.guard != nil {
+					safe := delta
+					out := g.guard.InspectOutput(delta)
+					g.recordFindings(ctx, "output", out.Findings)
+					safe = out.Text
+					text.WriteString(safe)
+					if g.guard.InspectOutput(text.String()).Blocked {
+						g.tel.Guardrail.Add(ctx, 1, metricOpts([]attribute.KeyValue{
+							attribute.String("gateway.guardrail.stage", "output"),
+							attribute.String("gateway.guardrail.type", "output_policy"),
+						}))
+						span.SetStatus(codes.Error, "guardrail blocked output")
+						g.writeStreamLine(w, flusher, []byte("data: {\"error\":{\"message\":\"the model response was blocked by an output policy\",\"type\":\"guardrail_error\",\"code\":\"output_blocked\"}}"))
+						g.writeStreamLine(w, flusher, []byte("data: [DONE]"))
+						outputBlocked = true
+						break
+					}
+					if safe != delta {
+						line = rewriteStreamText(data, safe)
+					}
+				} else if delta != "" {
+					text.WriteString(delta)
+				}
 			}
+		}
+		if _, err := w.Write(append(line, '\n')); err != nil {
+			clientGone = true
+			break
+		}
+		if flusher != nil {
+			flusher.Flush()
 		}
 	}
 
@@ -857,6 +1100,7 @@ func (g *Gateway) stream(w http.ResponseWriter, ctx context.Context, req *llm.Ch
 	spend := g.costs.Cost(target.Key, in, out)
 	span.SetAttributes(telemetry.AttrUsage(in, out)...)
 	span.SetAttributes(attribute.Bool("gateway.stream.client_disconnected", clientGone))
+	span.SetAttributes(attribute.Bool("gateway.stream.output_blocked", outputBlocked))
 
 	status := http.StatusOK
 	if clientGone {
@@ -869,6 +1113,82 @@ func (g *Gateway) stream(w http.ResponseWriter, ctx context.Context, req *llm.Ch
 		Model: target.Key, Provider: target.Provider, Cache: "bypass",
 		PromptTokens: in, CompletionTokens: out, CostUSD: spend,
 	})
+}
+
+// writeStreamLine writes a complete SSE line and flushes it.
+func (g *Gateway) writeStreamLine(w http.ResponseWriter, flusher http.Flusher, line []byte) {
+	if _, err := w.Write(append(line, '\n', '\n')); err != nil {
+		return
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+// rewriteStreamText replaces the delta text of a single-choice stream chunk
+// with the redacted text and returns the new data line.
+func rewriteStreamText(data []byte, text string) []byte {
+	var chunk map[string]any
+	if json.Unmarshal(data, &chunk) != nil {
+		return append([]byte("data: "), data...)
+	}
+	choices, _ := chunk["choices"].([]any)
+	if len(choices) != 1 {
+		return append([]byte("data: "), data...)
+	}
+	c, _ := choices[0].(map[string]any)
+	delta, _ := c["delta"].(map[string]any)
+	if delta == nil {
+		return append([]byte("data: "), data...)
+	}
+	if _, ok := delta["content"].(string); !ok {
+		return append([]byte("data: "), data...)
+	}
+	delta["content"] = text
+	raw, err := json.Marshal(chunk)
+	if err != nil {
+		return append([]byte("data: "), data...)
+	}
+	return append([]byte("data: "), raw...)
+}
+
+// recordFindings adds guardrail finding counts to the metrics.
+func (g *Gateway) recordFindings(ctx context.Context, stage string, findings []guardrails.Finding) {
+	for _, f := range findings {
+		g.tel.Guardrail.Add(ctx, int64(f.Count), metricOpts([]attribute.KeyValue{
+			attribute.String("gateway.guardrail.stage", stage),
+			attribute.String("gateway.guardrail.type", f.Type),
+		}))
+	}
+}
+
+// promptVector embeds text with the configured cache.semantic_model.
+func (g *Gateway) promptVector(ctx context.Context, text string) ([]float32, bool) {
+	name := g.cfg.Cache.SemanticModel
+	if name == "" {
+		return nil, false
+	}
+	target, prov, err := g.capabilityTarget(name, "embedding")
+	if err != nil {
+		g.log.Warn("semantic cache embedding model", "model", name, "err", err)
+		return nil, false
+	}
+	emb, ok := prov.(provider.Embedder)
+	if !ok {
+		g.log.Warn("semantic cache model provider does not support embeddings", "model", name)
+		return nil, false
+	}
+	input, _ := json.Marshal(text)
+	resp, err := emb.Embed(ctx, &provider.EmbeddingRequest{Model: target.Model, Input: input}, target.Model)
+	if err != nil || resp == nil || len(resp.Data) == 0 || len(resp.Data[0].Embedding) == 0 {
+		g.log.Warn("semantic cache embedding failed", "model", name, "err", err)
+		return nil, false
+	}
+	vec := make([]float32, len(resp.Data[0].Embedding))
+	for i, v := range resp.Data[0].Embedding {
+		vec[i] = float32(v)
+	}
+	return vec, true
 }
 
 func (g *Gateway) setResponseHeaders(w http.ResponseWriter, route, prov, model, cacheState string, spend float64, attempts int) {

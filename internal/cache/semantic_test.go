@@ -43,6 +43,25 @@ func TestSemanticExpiryAndLimit(t *testing.T) {
 	}
 }
 
+func TestSemanticVectorHit(t *testing.T) {
+	s := NewSemantic(10)
+	s.StoreVector("k1", "m1", []float32{1, 0, 0}, []byte(`{"ok":true}`), time.Minute)
+
+	got, ok := s.LookupVector("m1", []float32{0.9, 0.1, 0}, 0.9)
+	if !ok || string(got) != `{"ok":true}` {
+		t.Fatalf("close vector missed: ok=%v value=%q", ok, got)
+	}
+	if _, ok := s.LookupVector("m1", []float32{0, 1, 0}, 0.9); ok {
+		t.Fatal("far vector must miss")
+	}
+	if _, ok := s.LookupVector("other-model", []float32{1, 0, 0}, 0.9); ok {
+		t.Fatal("a different model must not hit")
+	}
+	if _, ok := s.LookupVector("m1", []float32{1, 0}, 0.9); ok {
+		t.Fatal("a vector of another size must miss")
+	}
+}
+
 func TestSemanticThreshold(t *testing.T) {
 	a := "Summarize the quarterly sales report for the north region."
 	b := "Please summarize the quarterly sales report for the north region."

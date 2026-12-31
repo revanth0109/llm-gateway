@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +12,13 @@ import (
 type SemanticCache interface {
 	Lookup(model, prompt string, threshold float64) ([]byte, bool)
 	Store(key, model, prompt string, value []byte, ttl time.Duration)
+}
+
+// VectorCache is a semantic cache that compares embedding vectors with cosine
+// similarity. It is used when cache.semantic_model is set.
+type VectorCache interface {
+	LookupVector(model string, vec []float32, threshold float64) ([]byte, bool)
+	StoreVector(key, model string, vec []float32, value []byte, ttl time.Duration)
 }
 
 // Semantic is a small in-process cache that finds likely repeats by text
@@ -26,6 +34,7 @@ type semanticEntry struct {
 	key     string
 	model   string
 	grams   map[string]struct{}
+	vec     []float32
 	value   []byte
 	expires time.Time
 }
@@ -89,6 +98,23 @@ func jaccard(a, b map[string]struct{}) float64 {
 // Similarity returns the Jaccard similarity of two prompts in [0, 1].
 func Similarity(a, b string) float64 {
 	return jaccard(trigrams(a), trigrams(b))
+}
+
+// Cosine returns the cosine similarity of two vectors in [-1, 1].
+func Cosine(a, b []float32) float64 {
+	if len(a) == 0 || len(a) != len(b) {
+		return 0
+	}
+	var dot, na, nb float64
+	for i := range a {
+		dot += float64(a[i]) * float64(b[i])
+		na += float64(a[i]) * float64(a[i])
+		nb += float64(b[i]) * float64(b[i])
+	}
+	if na == 0 || nb == 0 {
+		return 0
+	}
+	return dot / (math.Sqrt(na) * math.Sqrt(nb))
 }
 
 // Lookup returns a cached response for the same model when the prompt
@@ -163,7 +189,70 @@ func (s *Semantic) Store(key, model, prompt string, value []byte, ttl time.Durat
 	}
 }
 
+// LookupVector returns a cached response for the same model when the cosine
+// similarity of the vectors is at least threshold.
+func (s *Semantic) LookupVector(model string, vec []float32, threshold float64) ([]byte, bool) {
+	if s == nil || len(vec) == 0 {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	best := -1
+	bestScore := 0.0
+	kept := s.items[:0]
+	for _, e := range s.items {
+		if !e.expires.IsZero() && now.After(e.expires) {
+			continue
+		}
+		kept = append(kept, e)
+		if e.model != model || len(e.vec) != len(vec) {
+			continue
+		}
+		if score := Cosine(vec, e.vec); score >= threshold && (best < 0 || score > bestScore) {
+			bestScore = score
+			best = len(kept) - 1
+		}
+	}
+	s.items = kept
+	if best < 0 {
+		return nil, false
+	}
+	hit := s.items[best]
+	copy(s.items[1:best+1], s.items[0:best])
+	s.items[0] = hit
+	return append([]byte(nil), hit.value...), true
+}
+
+// StoreVector adds or replaces an entry with its embedding vector.
+func (s *Semantic) StoreVector(key, model string, vec []float32, value []byte, ttl time.Duration) {
+	if s == nil || len(vec) == 0 {
+		return
+	}
+	var exp time.Time
+	if ttl > 0 {
+		exp = time.Now().Add(ttl)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := semanticEntry{
+		key: key, model: model, vec: append([]float32(nil), vec...),
+		value: append([]byte(nil), value...), expires: exp,
+	}
+	for i, e := range s.items {
+		if e.key == key {
+			s.items = append(s.items[:i], s.items[i+1:]...)
+			break
+		}
+	}
+	s.items = append([]semanticEntry{entry}, s.items...)
+	if len(s.items) > s.max {
+		s.items = s.items[:s.max]
+	}
+}
+
 var _ SemanticCache = (*Semantic)(nil)
+var _ VectorCache = (*Semantic)(nil)
 
 func (s *Semantic) Len() int {
 	if s == nil {

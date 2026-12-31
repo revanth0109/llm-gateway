@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/revanth0109/llm-gateway/internal/audit"
 	"github.com/revanth0109/llm-gateway/internal/keystore"
 	"github.com/revanth0109/llm-gateway/internal/oidc"
 )
@@ -31,6 +33,20 @@ type keyInput struct {
 type keyOutput struct {
 	keystore.Key
 	Value string `json:"value,omitempty"`
+}
+
+// recordAudit stores an admin change with the actor that made it.
+func (a *API) recordAudit(r *http.Request, action, kind, name, detail string) {
+	if a.audit == nil {
+		return
+	}
+	actor := "admin"
+	if id, ok := a.session(r); ok && id.Email != "" {
+		actor = id.Email
+	}
+	_ = a.audit.Add(r.Context(), audit.Entry{
+		Time: time.Now().UTC(), Actor: actor, Action: action, Kind: kind, Name: name, Detail: detail,
+	})
 }
 
 // isAdmin accepts the admin key or an OIDC session of an admin user.
@@ -104,6 +120,10 @@ func (a *API) adminCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", "name is required")
 		return
 	}
+	if k.ExpiresAt != nil && !k.ExpiresAt.After(time.Now()) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", "expires_at must be in the future")
+		return
+	}
 	value := in.Value
 	if value == "" {
 		value = "sk-gw-" + randomToken(16)
@@ -119,6 +139,7 @@ func (a *API) adminCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 		return
 	}
+	a.recordAudit(r, "create", "key", k.Name, "")
 	writeJSONStatus(w, http.StatusCreated, keyOutput{Key: k, Value: value})
 }
 
@@ -132,6 +153,10 @@ func (a *API) adminUpdateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	k := in.Key
 	k.Name = name
+	if k.ExpiresAt != nil && !k.ExpiresAt.After(time.Now()) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_request_error", "expires_at must be in the future")
+		return
+	}
 	k.ValueHash = ""
 	if in.Value != "" {
 		k.ValueHash = keystore.HashValue(in.Value)
@@ -152,6 +177,7 @@ func (a *API) adminUpdateKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 		return
 	}
+	a.recordAudit(r, "update", "key", k.Name, "")
 	writeJSON(w, keyOutput{Key: k, Value: in.Value})
 }
 
@@ -169,10 +195,12 @@ func (a *API) findKey(r *http.Request, name string) (keystore.Key, bool) {
 }
 
 func (a *API) adminDeleteKey(w http.ResponseWriter, r *http.Request) {
-	if err := a.keys.DeleteKey(r.Context(), r.PathValue("name")); err != nil {
+	name := r.PathValue("name")
+	if err := a.keys.DeleteKey(r.Context(), name); err != nil {
 		writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 		return
 	}
+	a.recordAudit(r, "delete", "key", name, "")
 	writeJSON(w, map[string]any{"deleted": true})
 }
 
@@ -212,6 +240,7 @@ func (a *API) adminCreateTeam(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 		return
 	}
+	a.recordAudit(r, "create", "team", t.Name, "")
 	writeJSONStatus(w, http.StatusCreated, t)
 }
 
@@ -226,15 +255,50 @@ func (a *API) adminUpdateTeam(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 		return
 	}
+	a.recordAudit(r, "update", "team", t.Name, "")
 	writeJSON(w, t)
 }
 
 func (a *API) adminDeleteTeam(w http.ResponseWriter, r *http.Request) {
-	if err := a.keys.DeleteTeam(r.Context(), r.PathValue("name")); err != nil {
+	name := r.PathValue("name")
+	if err := a.keys.DeleteTeam(r.Context(), name); err != nil {
 		writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 		return
 	}
+	a.recordAudit(r, "delete", "team", name, "")
 	writeJSON(w, map[string]any{"deleted": true})
+}
+
+func (a *API) adminAudit(w http.ResponseWriter, r *http.Request) {
+	limit := 50
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	entries, err := a.audit.List(r.Context(), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "audit_error", "server_error", err.Error())
+		return
+	}
+	if entries == nil {
+		entries = []audit.Entry{}
+	}
+	writeJSON(w, map[string]any{"object": "list", "data": entries})
+}
+
+// adminReload re-reads the config file and swaps the running handler.
+func (a *API) adminReload(w http.ResponseWriter, r *http.Request) {
+	if a.reload == nil {
+		writeError(w, http.StatusNotImplemented, "reload_unavailable", "invalid_request_error", "config reload is not enabled")
+		return
+	}
+	if err := a.reload(); err != nil {
+		writeError(w, http.StatusInternalServerError, "reload_failed", "server_error", err.Error())
+		return
+	}
+	a.recordAudit(r, "reload", "config", "config.yaml", "")
+	writeJSON(w, map[string]any{"reloaded": true})
 }
 
 func (a *API) adminCluster(w http.ResponseWriter, r *http.Request) {

@@ -323,6 +323,18 @@ try {
   #ov-recent th:nth-child(6), #ov-recent th:nth-child(7), #ov-recent td:nth-child(6), #ov-recent td:nth-child(7),
   #logs th:nth-child(9), #logs th:nth-child(10), #logs td:nth-child(9), #logs td:nth-child(10),
   #u-days th:last-child, #u-days td:last-child { text-align: right; }
+  #keys td { white-space: normal; }
+  #keys td, #keys th { padding-left: 10px; padding-right: 10px; }
+  #keys td:first-child { min-width: 170px; }
+  #keys td:nth-child(2), #keys td:nth-child(3), #keys td:nth-child(4), #keys td:nth-child(5),
+  #keys td:nth-child(6), #keys td:nth-child(8), #keys td:nth-child(9) { white-space: nowrap; }
+  #budget-requests td { white-space: normal; }
+  #budget-requests td:nth-child(2), #budget-requests td:nth-child(3), #budget-requests td:nth-child(5), #budget-requests td:nth-child(6) { white-space: nowrap; }
+  #my-budget-requests td { white-space: normal; }
+  #my-budget-requests td:nth-child(1), #my-budget-requests td:nth-child(2), #my-budget-requests td:nth-child(3), #my-budget-requests td:nth-child(5), #my-budget-requests td:nth-child(6) { white-space: nowrap; }
+  #keys .row-actions { flex-wrap: nowrap; }
+  #audit td { white-space: normal; }
+  #audit td:nth-child(1), #audit td:nth-child(2), #audit td:nth-child(3), #audit td:nth-child(4) { white-space: nowrap; }
   .empty-state { padding: 28px 18px; text-align: center; color: var(--muted); font-size: 13px; }
   .empty-state.err, .err-box { color: var(--bad); }
   .muted { color: var(--muted); }
@@ -657,6 +669,25 @@ try {
             <div id="u-days" class="empty-state">Loading...</div>
           </div>
         </div>
+        <div class="card" style="margin-top:20px">
+          <div class="card-head-inline">
+            <div class="card-title">
+              <h3>Request a budget increase</h3>
+              <p>Ask an admin to raise the daily or monthly budget of your key or team. Give a clear reason.</p>
+            </div>
+            <span class="muted small" id="br-msg"></span>
+          </div>
+          <div class="form-grid">
+            <label class="field">Apply to<select id="br-scope"><option value="key">My key</option><option value="team" hidden>My team</option></select></label>
+            <label class="field">New daily budget (USD)<input id="br-daily" type="number" min="0" step="0.01" placeholder="Blank = no change"></label>
+            <label class="field">New monthly budget (USD)<input id="br-monthly" type="number" min="0" step="0.01" placeholder="Blank = no change"></label>
+            <label class="field">Reason<input id="br-reason" placeholder="Why do you need a higher budget?"></label>
+          </div>
+          <div style="margin-top:14px">
+            <button class="btn primary" onclick="createBudgetRequest()">Send request</button>
+          </div>
+          <div id="my-budget-requests" style="margin-top:18px" class="empty-state">No budget requests yet.</div>
+        </div>
       </section>
 
       <section class="page" id="page-logs">
@@ -693,8 +724,10 @@ try {
             <label class="field">Key value<input id="k-value" placeholder="Leave blank to generate"></label>
             <label class="field">Team<select id="k-team"></select></label>
             <label class="field">Daily budget (USD)<input id="k-budget" type="number" min="0" step="0.01" placeholder="0 = none"></label>
+            <label class="field">Monthly budget (USD)<input id="k-monthly" type="number" min="0" step="0.01" placeholder="0 = none"></label>
             <label class="field">Rate limit (RPM)<input id="k-rpm" type="number" min="0" placeholder="0 = none"></label>
             <label class="field">Allowed routes<input id="k-routes" placeholder="fast, smart (blank = all)"></label>
+            <label class="field">Expires at (optional)<input id="k-expires" placeholder="e.g. 2027-01-31T00:00:00Z"></label>
           </div>
           <div style="margin-top:14px">
             <button class="btn primary" onclick="createKey()">Create key</button>
@@ -710,6 +743,16 @@ try {
           </div>
           <div id="keys" class="empty-state">Loading...</div>
         </div>
+        <div class="card flush" style="margin-top:20px">
+          <div class="card-head">
+            <div class="card-title">
+              <h3>Budget increase requests</h3>
+              <p>Keys and teams ask for a higher daily or monthly budget with a reason. A pending request needs an admin decision.</p>
+            </div>
+            <button class="btn sm ghost" onclick="loadBudgetRequests()">Refresh</button>
+          </div>
+          <div id="budget-requests" class="empty-state">Loading...</div>
+        </div>
       </section>
 
       <section class="page" id="page-teams">
@@ -721,6 +764,7 @@ try {
           <div class="form-grid">
             <label class="field">Team name<input id="t-name" placeholder="e.g. platform"></label>
             <label class="field">Daily budget (USD)<input id="t-budget" type="number" min="0" step="0.01" placeholder="0 = none"></label>
+            <label class="field">Monthly budget (USD)<input id="t-monthly" type="number" min="0" step="0.01" placeholder="0 = none"></label>
             <label class="field">Rate limit (RPM)<input id="t-rpm" type="number" min="0" placeholder="0 = none"></label>
           </div>
           <div style="margin-top:14px">
@@ -780,6 +824,16 @@ try {
         </div>
         <div class="card flush" style="margin-top:20px">
           <div class="card-head">
+            <div class="card-title">
+              <h3>Admin audit</h3>
+              <p>Recent key, team and config changes</p>
+            </div>
+            <button class="btn sm ghost" onclick="loadAudit()">Refresh</button>
+          </div>
+          <div id="audit" class="empty-state">Loading...</div>
+        </div>
+        <div class="card flush" style="margin-top:20px">
+          <div class="card-head">
             <h3>Raw system info</h3>
             <button class="btn sm ghost" onclick="loadInfo()">Refresh</button>
           </div>
@@ -829,6 +883,7 @@ let CURRENT = 'overview';
 let INFO = {};
 let HEALTH = null;
 let cachedKeys = {};
+let MY_TEAM = '';
 let toastTimer = null;
 
 for (const id of ['gw-key', 'admin-key']) {
@@ -845,6 +900,13 @@ function fmtTime(at) {
   const d = new Date(at);
   if (isNaN(d.getTime())) return String(at);
   return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+}
+function fmtDateTime(at) {
+  if (!at) return '—';
+  const d = new Date(at);
+  if (isNaN(d.getTime())) return String(at);
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 }
 function errorText(e) { return String(e && e.message ? e.message : e); }
 
@@ -978,12 +1040,12 @@ function show(page) {
 function refresh(page) {
   if (page === 'overview') { loadHealth(); loadOverview(); loadInfo(); }
   if (page === 'playground') loadModels();
-  if (page === 'usage') loadUsage();
+  if (page === 'usage') { loadUsage(); loadMyBudgetRequests(); }
   if (page === 'logs') loadLogs();
   if (page === 'keys') loadKeys();
   if (page === 'teams') { loadTeams(); fillTeams(); }
   if (page === 'cluster') loadCluster();
-  if (page === 'system') loadInfo();
+  if (page === 'system') { loadInfo(); loadAudit(); }
 }
 function setStat(id, value, hint) {
   $(id).textContent = value;
@@ -1094,7 +1156,8 @@ async function loadOverview() {
     const tokens = days.reduce((s, d) => s + (d.prompt_tokens || 0) + (d.completion_tokens || 0), 0);
     const reqs = u.total_requests || 0;
     setStat('ov-requests', reqs, 'Last 7 days · ' + tokens + ' tokens');
-    setStat('ov-spend', money(u.spent_today), u.budget_usd > 0 ? 'of ' + money(u.budget_usd) + ' daily budget' : 'No daily budget');
+    const ovMonth = u.monthly_budget_usd > 0 ? ' · month ' + money(u.spent_month) + ' of ' + money(u.monthly_budget_usd) : '';
+    setStat('ov-spend', money(u.spent_today), (u.budget_usd > 0 ? 'of ' + money(u.budget_usd) + ' daily budget' : 'No daily budget') + ovMonth);
     setStat('ov-cache', (reqs ? Math.round(hits / reqs * 100) : 0) + '%', hits + ' cache hits');
     $('ov-chart-total').textContent = reqs.toLocaleString() + ' total';
     renderChart($('ov-chart'), days);
@@ -1212,11 +1275,14 @@ async function loadUsage() {
   const days = $('usage-days').value;
   try {
     const u = (await request('/v1/usage?days=' + encodeURIComponent(days))).body;
+    MY_TEAM = u.team || '';
+    updateBudgetScope();
     const list = u.days || [];
     const hits = list.reduce((s, d) => s + (d.cache_hits || 0), 0);
     const reqs = u.total_requests || 0;
     setStat('u-requests', reqs, 'Last ' + days + ' days');
-    setStat('u-spend', money(u.spent_today), u.budget_usd > 0 ? 'of ' + money(u.budget_usd) + ' daily budget' : 'No daily budget');
+    const monthHint = u.monthly_budget_usd > 0 ? ' · month ' + money(u.spent_month) + ' of ' + money(u.monthly_budget_usd) : '';
+    setStat('u-spend', money(u.spent_today), (u.budget_usd > 0 ? 'of ' + money(u.budget_usd) + ' daily budget' : 'No daily budget') + monthHint);
     setStat('u-total', money(u.total_cost_usd), 'Across ' + list.length + (list.length === 1 ? ' day' : ' days'));
     setStat('u-cache', (reqs ? Math.round(hits / reqs * 100) : 0) + '%', hits + ' cache hits');
     $('u-chart-total').textContent = reqs.toLocaleString() + ' total';
@@ -1271,6 +1337,30 @@ async function loadLogs() {
   }
 }
 
+async function loadAudit() {
+  const el = $('audit');
+  if (!el) return;
+  try {
+    const entries = (await request('/admin/v1/audit?limit=50', {}, true)).body.data || [];
+    el.className = '';
+    el.innerHTML = entries.length ? table(
+      ['Time', 'Actor', 'Action', 'Kind', 'Name', 'Detail'],
+      entries.map(e => [
+        '<span class="t-mono">' + esc(fmtTime(e.time)) + '</span>',
+        esc(e.actor || '—'),
+        '<span class="badge accent">' + esc(e.action || '') + '</span>',
+        esc(e.kind || '—'),
+        '<code>' + esc(e.name || '—') + '</code>',
+        esc(e.detail || '—')
+      ])
+    ) : '<div class="empty-state">No admin changes yet.</div>';
+  } catch (e) {
+    el.className = '';
+    const m = errorText(e);
+    el.innerHTML = m.indexOf('401') === 0 ? needKey('Set the admin key in Connection to read the audit log.') : '<div class="empty-state err">' + esc(m) + '</div>';
+  }
+}
+
 async function fillTeams() {
   try {
     const teams = (await request('/admin/v1/teams', {}, true)).body;
@@ -1289,22 +1379,29 @@ async function loadKeys() {
     cachedKeys = {};
     const rows = keys.map(k => {
       cachedKeys[k.name] = k;
+      const expired = k.expires_at && new Date(k.expires_at).getTime() <= Date.now();
+      const state = expired
+        ? '<span class="badge bad">Expired</span>'
+        : '<span class="badge ' + (k.disabled ? 'bad' : 'good') + '">' + (k.disabled ? 'Disabled' : 'Active') + '</span>';
       return [
         '<code>' + esc(k.name) + '</code>',
         '<div class="key-value"><code title="' + esc(k.value_hash || '') + '">sha256:' + esc((k.value_hash || '').slice(0, 12)) + '…</code></div>',
         esc(k.team || '—'),
         k.budget_usd ? money(k.budget_usd) : '—',
+        k.monthly_budget_usd ? money(k.monthly_budget_usd) : '—',
         k.rate_limit_rpm || '—',
         (k.allowed_routes || []).map(esc).join(', ') || 'All',
-        '<span class="badge ' + (k.disabled ? 'bad' : 'good') + '">' + (k.disabled ? 'Disabled' : 'Active') + '</span>',
+        k.expires_at ? '<span class="t-mono">' + esc(fmtDateTime(k.expires_at)) + '</span>' : 'Never',
+        state,
         '<div class="row-actions"><button class="btn sm" data-action="toggle" data-name="' + esc(k.name) + '">' + (k.disabled ? 'Enable' : 'Disable') + '</button><button class="btn sm danger" data-action="delete" data-name="' + esc(k.name) + '">Delete</button></div>'
       ];
     });
     $('keys-count').textContent = keys.length + ' key' + (keys.length === 1 ? '' : 's');
     el.className = '';
-    el.innerHTML = rows.length ? table(['Name', 'Fingerprint', 'Team', 'Daily budget', 'RPM', 'Routes', 'State', 'Actions'], rows) : '<div class="empty-state">No virtual keys yet. Create one above.</div>';
+    el.innerHTML = rows.length ? table(['Name', 'Fingerprint', 'Team', 'Daily budget', 'Monthly budget', 'RPM', 'Routes', 'Expires', 'State', 'Actions'], rows) : '<div class="empty-state">No virtual keys yet. Create one above.</div>';
     bindActions(el, { toggle: toggleKey, delete: deleteKey });
     fillTeams();
+    loadBudgetRequests();
   } catch (e) {
     $('keys-count').textContent = '';
     el.className = '';
@@ -1319,9 +1416,20 @@ async function createKey() {
     value: $('k-value').value.trim(),
     team: $('k-team').value,
     budget_usd: Number($('k-budget').value || 0),
+    monthly_budget_usd: Number($('k-monthly').value || 0),
     rate_limit_rpm: Number($('k-rpm').value || 0),
     allowed_routes: $('k-routes').value.split(',').map(s => s.trim()).filter(Boolean)
   };
+  const expiresRaw = $('k-expires').value.trim();
+  if (expiresRaw) {
+    const when = new Date(expiresRaw);
+    if (isNaN(when.getTime())) {
+      msg.className = 'muted small text-err';
+      msg.textContent = 'Expires at is not a valid date.';
+      return;
+    }
+    body.expires_at = when.toISOString();
+  }
   if (!body.name) {
     msg.className = 'muted small text-err';
     msg.textContent = 'Name is required.';
@@ -1331,7 +1439,7 @@ async function createKey() {
     const created = (await request('/admin/v1/keys', { method: 'POST', body: JSON.stringify(body) }, true)).body;
     msg.className = 'muted small text-ok';
     msg.textContent = 'Key created. Copy it now: ' + ((created && created.value) || body.value);
-    $('k-name').value = ''; $('k-value').value = ''; $('k-budget').value = ''; $('k-rpm').value = ''; $('k-routes').value = '';
+    $('k-name').value = ''; $('k-value').value = ''; $('k-budget').value = ''; $('k-monthly').value = ''; $('k-rpm').value = ''; $('k-routes').value = ''; $('k-expires').value = '';
     toast('Key created');
     loadKeys();
   } catch (e) {
@@ -1356,6 +1464,115 @@ async function deleteKey(name) {
     loadKeys();
   } catch (e) { toast(errorText(e)); }
 }
+async function loadBudgetRequests() {
+  const el = $('budget-requests');
+  if (!el) return;
+  try {
+    const list = (await request('/admin/v1/budget-requests', {}, true)).body.data || [];
+    const diff = (cur, want) => want > 0 ? money(cur) + ' → ' + money(want) : (cur > 0 ? money(cur) : '—');
+    const rows = list.map(b => {
+      const target = b.team ? '<code>team: ' + esc(b.team) + '</code>' : '<code>' + esc(b.key) + '</code>';
+      const status = b.status === 'approved' ? '<span class="badge good">approved</span>'
+        : (b.status === 'rejected' ? '<span class="badge bad">rejected</span>' : '<span class="badge warn">pending</span>');
+      const decision = b.status === 'pending'
+        ? '<div class="row-actions"><button class="btn sm primary" data-action="approveReq" data-name="' + esc(b.id) + '">Approve</button><button class="btn sm danger" data-action="rejectReq" data-name="' + esc(b.id) + '">Reject</button></div>'
+        : '<span class="muted small">' + esc(b.reviewed_by || '') + (b.review_note ? ' · ' + esc(b.review_note) : '') + '</span>';
+      return [
+        target,
+        diff(b.current_daily_budget_usd, b.daily_budget_usd),
+        diff(b.current_monthly_budget_usd, b.monthly_budget_usd),
+        esc(b.reason),
+        '<span class="t-mono">' + esc(fmtDateTime(b.requested_at)) + '</span>',
+        status,
+        decision
+      ];
+    });
+    el.className = '';
+    el.innerHTML = rows.length ? table(['Key / team', 'Daily budget', 'Monthly budget', 'Reason', 'Requested', 'Status', 'Decision'], rows) : '<div class="empty-state">No budget increase requests yet.</div>';
+    bindActions(el, { approveReq: approveBudgetRequest, rejectReq: rejectBudgetRequest });
+  } catch (e) {
+    el.className = '';
+    el.innerHTML = errorBlock(e, true);
+  }
+}
+async function approveBudgetRequest(id) {
+  try {
+    await request('/admin/v1/budget-requests/' + encodeURIComponent(id) + '/approve', { method: 'POST' }, true);
+    toast('Budget increased');
+    loadKeys();
+  } catch (e) { toast(errorText(e)); }
+}
+async function rejectBudgetRequest(id) {
+  const note = prompt('Reason for rejection (optional):');
+  if (note === null) return;
+  try {
+    await request('/admin/v1/budget-requests/' + encodeURIComponent(id) + '/reject', { method: 'POST', body: JSON.stringify({ note: note.trim() }) }, true);
+    toast('Budget request rejected');
+    loadBudgetRequests();
+  } catch (e) { toast(errorText(e)); }
+}
+function updateBudgetScope() {
+  const sel = $('br-scope');
+  if (!sel) return;
+  const teamOpt = sel.querySelector('option[value="team"]');
+  teamOpt.hidden = !MY_TEAM;
+  teamOpt.textContent = MY_TEAM ? 'My team (' + MY_TEAM + ')' : 'My team';
+  if (!MY_TEAM && sel.value === 'team') sel.value = 'key';
+}
+async function createBudgetRequest() {
+  const msg = $('br-msg');
+  const body = {
+    daily_budget_usd: Number($('br-daily').value || 0),
+    monthly_budget_usd: Number($('br-monthly').value || 0),
+    reason: $('br-reason').value.trim()
+  };
+  if (MY_TEAM && $('br-scope').value === 'team') body.team = MY_TEAM;
+  if (!body.daily_budget_usd && !body.monthly_budget_usd) {
+    msg.className = 'muted small text-err';
+    msg.textContent = 'Enter a higher daily or monthly budget.';
+    return;
+  }
+  if (body.reason.length < 10) {
+    msg.className = 'muted small text-err';
+    msg.textContent = 'Give a reason of at least 10 characters.';
+    return;
+  }
+  try {
+    await request('/v1/budget-requests', { method: 'POST', body: JSON.stringify(body) });
+    msg.className = 'muted small text-ok';
+    msg.textContent = 'Request sent. An admin will review it.';
+    $('br-daily').value = ''; $('br-monthly').value = ''; $('br-reason').value = '';
+    $('br-scope').value = 'key';
+    toast('Budget request sent');
+    loadMyBudgetRequests();
+  } catch (e) {
+    msg.className = 'muted small text-err';
+    msg.textContent = errorText(e);
+  }
+}
+async function loadMyBudgetRequests() {
+  const el = $('my-budget-requests');
+  if (!el) return;
+  try {
+    const list = (await request('/v1/budget-requests')).body.data || [];
+    el.className = '';
+    el.innerHTML = list.length ? table(
+      ['Target', 'Daily budget', 'Monthly budget', 'Reason', 'Status', 'Requested', 'Decision'],
+      list.map(b => [
+        b.team ? '<code>team: ' + esc(b.team) + '</code>' : '<code>' + esc(b.key) + '</code>',
+        b.daily_budget_usd ? money(b.daily_budget_usd) : '—',
+        b.monthly_budget_usd ? money(b.monthly_budget_usd) : '—',
+        esc(b.reason),
+        '<span class="badge ' + (b.status === 'approved' ? 'good' : b.status === 'rejected' ? 'bad' : 'warn') + '">' + esc(b.status) + '</span>',
+        '<span class="t-mono">' + esc(fmtDateTime(b.requested_at)) + '</span>',
+        b.review_note ? esc(b.review_note) : (b.reviewed_by ? esc(b.reviewed_by) : '—')
+      ])
+    ) : '<div class="empty-state">No budget requests yet.</div>';
+  } catch (e) {
+    el.className = '';
+    el.innerHTML = errorBlock(e, false);
+  }
+}
 async function loadTeams() {
   const el = $('teams');
   try {
@@ -1363,12 +1580,13 @@ async function loadTeams() {
     const rows = teams.map(t => [
       '<code>' + esc(t.name) + '</code>',
       t.budget_usd ? money(t.budget_usd) : '—',
+      t.monthly_budget_usd ? money(t.monthly_budget_usd) : '—',
       t.rate_limit_rpm || '—',
       '<button class="btn sm danger" data-action="delete" data-name="' + esc(t.name) + '">Delete</button>'
     ]);
     $('teams-count').textContent = teams.length + ' team' + (teams.length === 1 ? '' : 's');
     el.className = '';
-    el.innerHTML = rows.length ? table(['Team', 'Daily budget', 'RPM', 'Actions'], rows) : '<div class="empty-state">No teams yet. Create one above.</div>';
+    el.innerHTML = rows.length ? table(['Team', 'Daily budget', 'Monthly budget', 'RPM', 'Actions'], rows) : '<div class="empty-state">No teams yet. Create one above.</div>';
     bindActions(el, { delete: deleteTeam });
   } catch (e) {
     $('teams-count').textContent = '';
@@ -1382,6 +1600,7 @@ async function createTeam() {
   const body = {
     name: $('t-name').value.trim(),
     budget_usd: Number($('t-budget').value || 0),
+    monthly_budget_usd: Number($('t-monthly').value || 0),
     rate_limit_rpm: Number($('t-rpm').value || 0)
   };
   if (!body.name) {
@@ -1391,7 +1610,7 @@ async function createTeam() {
   }
   try {
     await request('/admin/v1/teams', { method: 'POST', body: JSON.stringify(body) }, true);
-    $('t-name').value = ''; $('t-budget').value = ''; $('t-rpm').value = '';
+    $('t-name').value = ''; $('t-budget').value = ''; $('t-monthly').value = ''; $('t-rpm').value = '';
     msg.className = 'muted small text-ok';
     msg.textContent = 'Team created.';
     toast('Team created');

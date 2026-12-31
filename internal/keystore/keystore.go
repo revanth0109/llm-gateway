@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -18,20 +19,28 @@ import (
 // Key is a virtual gateway key created at run time. ValueHash holds the
 // lowercase hex SHA-256 digest of the key value.
 type Key struct {
-	Name          string   `json:"name"`
-	ValueHash     string   `json:"value_hash,omitempty"`
-	Team          string   `json:"team,omitempty"`
-	BudgetUSD     float64  `json:"budget_usd,omitempty"`
-	RateLimitRPM  int      `json:"rate_limit_rpm,omitempty"`
-	AllowedRoutes []string `json:"allowed_routes,omitempty"`
-	Disabled      bool     `json:"disabled,omitempty"`
+	Name             string     `json:"name"`
+	ValueHash        string     `json:"value_hash,omitempty"`
+	Team             string     `json:"team,omitempty"`
+	BudgetUSD        float64    `json:"budget_usd,omitempty"` // daily budget
+	MonthlyBudgetUSD float64    `json:"monthly_budget_usd,omitempty"`
+	RateLimitRPM     int        `json:"rate_limit_rpm,omitempty"`
+	AllowedRoutes    []string   `json:"allowed_routes,omitempty"`
+	Disabled         bool       `json:"disabled,omitempty"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+}
+
+// Expired reports whether the key is not valid at now.
+func (k Key) Expired(now time.Time) bool {
+	return k.ExpiresAt != nil && !k.ExpiresAt.IsZero() && !now.Before(*k.ExpiresAt)
 }
 
 // Team groups keys and can carry its own daily budget and rate limit.
 type Team struct {
-	Name         string  `json:"name"`
-	BudgetUSD    float64 `json:"budget_usd,omitempty"`
-	RateLimitRPM int     `json:"rate_limit_rpm,omitempty"`
+	Name             string  `json:"name"`
+	BudgetUSD        float64 `json:"budget_usd,omitempty"` // daily budget
+	MonthlyBudgetUSD float64 `json:"monthly_budget_usd,omitempty"`
+	RateLimitRPM     int     `json:"rate_limit_rpm,omitempty"`
 }
 
 // HashValue returns the SHA-256 digest of a key value as lowercase hex.

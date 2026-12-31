@@ -39,6 +39,7 @@ type Config struct {
 	Redis      RedisConfig               `yaml:"redis"`
 	Cache      CacheConfig               `yaml:"cache"`
 	Guardrails GuardrailConfig           `yaml:"guardrails"`
+	Budget     BudgetConfig              `yaml:"budget"`
 	Routing    RoutingConfig             `yaml:"routing"`
 	Providers  map[string]ProviderConfig `yaml:"providers"`
 	Models     map[string]ModelConfig    `yaml:"models"`
@@ -75,6 +76,7 @@ type CacheConfig struct {
 	SemanticEnabled    bool     `yaml:"semantic_enabled"`
 	SemanticThreshold  float64  `yaml:"semantic_threshold"`
 	SemanticMaxEntries int      `yaml:"semantic_max_entries"`
+	SemanticModel      string   `yaml:"semantic_model"` // optional embedding model
 }
 
 type GuardrailConfig struct {
@@ -86,6 +88,13 @@ type GuardrailConfig struct {
 	RedactOutput          bool     `yaml:"redact_output"`
 	BlockedInputPatterns  []string `yaml:"blocked_input_patterns"`
 	BlockedOutputPatterns []string `yaml:"blocked_output_patterns"`
+}
+
+// BudgetConfig controls how daily USD budgets are enforced.
+type BudgetConfig struct {
+	// DefaultMaxOutputTokens caps max_tokens for requests from keys or teams
+	// with a daily budget, when the request sets no output limit.
+	DefaultMaxOutputTokens int `yaml:"default_max_output_tokens"`
 }
 
 type RoutingConfig struct {
@@ -118,6 +127,7 @@ type ProviderConfig struct {
 
 	// Bedrock provider options. Credentials come from the standard AWS
 	// environment (env vars, shared config, SSO or an IAM role).
+	// BaseURL is optional and overrides the Bedrock endpoint.
 	Region string `yaml:"region"`
 
 	// Mock provider options.
@@ -144,12 +154,13 @@ type RouteConfig struct {
 }
 
 type KeyConfig struct {
-	Name          string   `yaml:"name"`
-	Value         string   `yaml:"value"`
-	Team          string   `yaml:"team"`
-	BudgetUSD     float64  `yaml:"budget_usd"`
-	RateLimitRPM  int      `yaml:"rate_limit_rpm"`
-	AllowedRoutes []string `yaml:"allowed_routes"`
+	Name             string   `yaml:"name"`
+	Value            string   `yaml:"value"`
+	Team             string   `yaml:"team"`
+	BudgetUSD        float64  `yaml:"budget_usd"` // daily budget
+	MonthlyBudgetUSD float64  `yaml:"monthly_budget_usd"`
+	RateLimitRPM     int      `yaml:"rate_limit_rpm"`
+	AllowedRoutes    []string `yaml:"allowed_routes"`
 }
 
 type AdminConfig struct {
@@ -227,6 +238,7 @@ func Default() *Config {
 			PIIEntities:   []string{"email", "phone", "ssn", "credit_card", "api_key"},
 			RedactOutput:  true,
 		},
+		Budget: BudgetConfig{DefaultMaxOutputTokens: 4096},
 		Routing: RoutingConfig{
 			Strategy:     "priority",
 			MaxAttempts:  2,
@@ -295,6 +307,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Cache.SemanticMaxEntries <= 0 {
 		c.Cache.SemanticMaxEntries = 500
+	}
+	if c.Budget.DefaultMaxOutputTokens < 0 {
+		add("budget.default_max_output_tokens must not be negative, got %d", c.Budget.DefaultMaxOutputTokens)
+	}
+	if c.Budget.DefaultMaxOutputTokens == 0 {
+		c.Budget.DefaultMaxOutputTokens = 4096
 	}
 	if c.Routing.MaxAttempts <= 0 {
 		c.Routing.MaxAttempts = 2
@@ -396,6 +414,15 @@ func (c *Config) Validate() error {
 			m.Weight = 1
 		}
 		c.Models[name] = m
+	}
+
+	if c.Cache.SemanticModel != "" {
+		m, ok := c.Models[c.Cache.SemanticModel]
+		if !ok {
+			add("cache.semantic_model references unknown model %q", c.Cache.SemanticModel)
+		} else if m.Kind != "embedding" {
+			add("cache.semantic_model %q must be a model with kind: embedding", c.Cache.SemanticModel)
+		}
 	}
 
 	if len(c.Routes) == 0 {

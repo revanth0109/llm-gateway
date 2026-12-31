@@ -95,6 +95,35 @@ func (r *Redis) SpentOn(ctx context.Context, key string, day time.Time) (float64
 	return v, err
 }
 
+// SpentMonth returns the total cost of a key in a UTC month. It sums the
+// daily usage hashes for every day of the month, so usage recorded before
+// monthly totals existed is included too.
+func (r *Redis) SpentMonth(ctx context.Context, key string, month time.Time) (float64, error) {
+	month = month.UTC()
+	year, mon, _ := month.Date()
+	start := time.Date(year, mon, 1, 0, 0, 0, 0, time.UTC)
+	pipe := r.client.Pipeline()
+	cmds := make([]*redis.StringCmd, 0, 31)
+	for day := start; day.Month() == mon; day = day.AddDate(0, 0, 1) {
+		cmds = append(cmds, pipe.HGet(ctx, r.dayKey(key, DayKey(day)), "cost"))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+		return 0, err
+	}
+	total := 0.0
+	for _, cmd := range cmds {
+		v, err := cmd.Float64()
+		if err == redis.Nil {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		total += v
+	}
+	return total, nil
+}
+
 func (r *Redis) Summary(ctx context.Context, key string, days int) (Summary, error) {
 	if days <= 0 {
 		days = 7
@@ -127,7 +156,11 @@ func (r *Redis) Summary(ctx context.Context, key string, days int) (Summary, err
 		out.Requests += st.Requests
 	}
 	sortDays(out.Days)
-	out.SpentToday = out.totalFor(DayKey(time.Now()))
+	now := time.Now()
+	out.SpentToday = out.totalFor(DayKey(now))
+	if month, err := r.SpentMonth(ctx, key, now); err == nil {
+		out.SpentMonth = month
+	}
 
 	raw, err := r.client.LRange(ctx, r.logKey(key), 0, 19).Result()
 	if err != nil && err != redis.Nil {

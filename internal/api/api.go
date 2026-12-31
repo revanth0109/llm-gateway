@@ -12,6 +12,8 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	"github.com/revanth0109/llm-gateway/internal/audit"
+	"github.com/revanth0109/llm-gateway/internal/budgetreq"
 	"github.com/revanth0109/llm-gateway/internal/cluster"
 	"github.com/revanth0109/llm-gateway/internal/config"
 	"github.com/revanth0109/llm-gateway/internal/gateway"
@@ -25,19 +27,26 @@ import (
 
 // Services holds the optional run-time services of the HTTP API.
 type Services struct {
-	Keys    keystore.Store
-	OIDC    *oidc.Provider
-	Cluster *cluster.Registry
-	MCP     *mcp.Manager
-	Plugins *plugin.Runner
+	Audit          audit.Store
+	Reload         func() error
+	Keys           keystore.Store
+	BudgetRequests budgetreq.Store
+	OIDC           *oidc.Provider
+	Cluster        *cluster.Registry
+	MCP            *mcp.Manager
+	Plugins        *plugin.Runner
 }
 
 type API struct {
-	gw      *gateway.Gateway
-	cfg     *config.Config
-	tel     *telemetry.Telemetry
-	log     *slog.Logger
-	keys    keystore.Store
+	gw         *gateway.Gateway
+	cfg        *config.Config
+	tel        *telemetry.Telemetry
+	log        *slog.Logger
+	keys       keystore.Store
+	budgetReqs budgetreq.Store
+
+	audit   audit.Store
+	reload  func() error
 	oidc    *oidc.Provider
 	cluster *cluster.Registry
 	mcp     *mcp.Manager
@@ -48,11 +57,19 @@ func New(gw *gateway.Gateway, cfg *config.Config, tel *telemetry.Telemetry, log 
 	if s.Keys == nil {
 		s.Keys = gw.KeyStore()
 	}
-	a := &API{gw: gw, cfg: cfg, tel: tel, log: log, keys: s.Keys, oidc: s.OIDC, cluster: s.Cluster, mcp: s.MCP, plugins: s.Plugins}
+	if s.Audit == nil {
+		s.Audit = audit.NewMemory()
+	}
+	if s.BudgetRequests == nil {
+		s.BudgetRequests = budgetreq.NewMemory()
+	}
+	a := &API{gw: gw, cfg: cfg, tel: tel, log: log, keys: s.Keys, budgetReqs: s.BudgetRequests, audit: s.Audit, reload: s.Reload, oidc: s.OIDC, cluster: s.Cluster, mcp: s.MCP, plugins: s.Plugins}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", a.auth(gw.ChatCompletions))
 	mux.HandleFunc("POST /openai/v1/chat/completions", a.auth(gw.ChatCompletions))
+	mux.HandleFunc("POST /v1/responses", a.auth(a.responses))
+	mux.HandleFunc("POST /openai/v1/responses", a.auth(a.responses))
 	mux.HandleFunc("POST /v1/embeddings", a.auth(gw.Embeddings))
 	mux.HandleFunc("POST /openai/v1/embeddings", a.auth(gw.Embeddings))
 	mux.HandleFunc("POST /v1/images/generations", a.auth(gw.Images))
@@ -65,6 +82,8 @@ func New(gw *gateway.Gateway, cfg *config.Config, tel *telemetry.Telemetry, log 
 	mux.HandleFunc("GET /openai/v1/models", a.auth(a.models))
 	mux.HandleFunc("GET /v1/usage", a.auth(a.usage))
 	mux.HandleFunc("GET /v1/logs", a.auth(a.logs))
+	mux.HandleFunc("POST /v1/budget-requests", a.auth(a.createBudgetRequest))
+	mux.HandleFunc("GET /v1/budget-requests", a.auth(a.listMyBudgetRequests))
 	mux.HandleFunc("POST /anthropic/v1/messages", a.auth(a.anthropicMessages))
 	mux.HandleFunc("POST /genai/v1beta/models/{action}", a.auth(a.geminiGenerate))
 	mux.HandleFunc("GET /genai/v1beta/models", a.auth(a.geminiModels))
@@ -84,6 +103,11 @@ func New(gw *gateway.Gateway, cfg *config.Config, tel *telemetry.Telemetry, log 
 	mux.HandleFunc("GET /admin/v1/teams/{name}", a.adminAuth(a.adminGetTeam))
 	mux.HandleFunc("PUT /admin/v1/teams/{name}", a.adminAuth(a.adminUpdateTeam))
 	mux.HandleFunc("DELETE /admin/v1/teams/{name}", a.adminAuth(a.adminDeleteTeam))
+	mux.HandleFunc("GET /admin/v1/budget-requests", a.adminAuth(a.adminListBudgetRequests))
+	mux.HandleFunc("POST /admin/v1/budget-requests/{id}/approve", a.adminAuth(a.adminApproveBudgetRequest))
+	mux.HandleFunc("POST /admin/v1/budget-requests/{id}/reject", a.adminAuth(a.adminRejectBudgetRequest))
+	mux.HandleFunc("GET /admin/v1/audit", a.adminAuth(a.adminAudit))
+	mux.HandleFunc("POST /admin/v1/reload", a.adminAuth(a.adminReload))
 	mux.HandleFunc("GET /admin/v1/cluster", a.adminAuth(a.adminCluster))
 	mux.HandleFunc("GET /admin/v1/mcp", a.adminAuth(a.adminMCP))
 	mux.HandleFunc("GET /admin/v1/plugins", a.adminAuth(a.adminPlugins))
@@ -143,6 +167,7 @@ func (a *API) usage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "usage_error", "server_error", "cannot read usage: "+err.Error())
 		return
 	}
+	s.Team = p.Team
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(s)
 }
