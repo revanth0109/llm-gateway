@@ -32,6 +32,7 @@ it costs no tokens.
 | Caching | Exact match on model, messages and sampling parameters. Optional semantic match finds a stored answer for a close prompt on the same model: by text similarity, or by embedding vectors (cosine similarity) when `cache.semantic_model` names an embedding model. Redis when `redis.addr` is set, else a bounded in-process LRU. Only non-streaming, low-temperature requests with no tools are cached. Cache hits cost 0 USD. |
 | Guardrails | Input size limit, PII and secret detection (email, phone, SSN, card with Luhn check, API keys, private keys) with redact or block, prompt injection heuristics, output redaction and output policy patterns. Redaction happens before the cache key is computed. Streamed replies are checked too: matching text is redacted, and an output policy match stops the stream with an SSE error event. |
 | Cost | Price table per model in USD per million tokens. Provider usage is used when present, otherwise a ~4 characters per token estimate. Spend is kept per key, per day, per model. |
+| Cost controls | Daily USD budgets per key and per team. Before a chat call, the gateway estimates the worst-case cost (prompt tokens with a safety margin plus the output limit) and lowers `max_tokens` to fit the remaining budget. The reserved amount is held for the request in flight, so parallel requests cannot spend the same budget. The default output limit is `budget.default_max_output_tokens` (4096). |
 | Governance | Gateway keys from `config.yaml` plus virtual keys and teams made at run time through `POST /admin/v1/keys` and `/admin/v1/teams` (memory, or Redis when set). Virtual key values are stored as SHA-256 hashes and compared in constant time, so plain text keys are not kept; a new key value is returned once at creation. A key can carry `expires_at`; an expired key gets 401. Old plain text virtual keys in Redis are migrated to hashes at startup. Daily USD budgets per key and per team (402), per-key or per-team token bucket rate limits (429) and allowed routes or models (403). With Redis, limits are shared across instances. |
 | Admin API | `/admin/v1/keys`, `/admin/v1/teams`, `/admin/v1/audit`, `/admin/v1/reload`, `/admin/v1/cluster`, `/admin/v1/mcp`, `/admin/v1/plugins`. Auth is the admin key (`admin.key` or `ADMIN_KEY`) or an admin OIDC session. Keys can be disabled, updated or deleted without a restart. `/admin/v1/audit` lists recent key, team and config changes (memory, or Redis when set). |
 | SSO | OIDC login (`/auth/login`, `/auth/callback`) with discovery, code exchange, RS256 ID token and JWKS check, domain or email allowlists, admin emails, and an HMAC-signed session cookie. |
@@ -228,6 +229,26 @@ config:
 - AWS credentials -> route `bedrock` (`amazon.nova-lite-v1:0` with
   `amazon.nova-pro-v1:0` fallback). The IAM principal needs `bedrock:InvokeModel`
   and `bedrock:InvokeModelWithResponseStream`.
+
+To use the gateway as a capped Bedrock endpoint, keep the model prices in
+`models` equal to your AWS Bedrock prices, then give the key a daily budget and
+allow only the `bedrock` route:
+
+```yaml
+keys:
+  - name: bedrock-app
+    value: "sk-gw-bedrock-0001"
+    budget_usd: 5.00
+    rate_limit_rpm: 60
+    allowed_routes: [bedrock]
+```
+
+Requests from this key can call only the Bedrock models in that route. The
+gateway caps `max_tokens` so the worst-case cost of each chat request fits the
+remaining daily budget, and returns 402 when the request cannot fit. This
+applies to `/v1/chat/completions`, `/v1/responses`, `/anthropic/v1/messages`,
+`/genai/...` and streaming calls. Bedrock `Converse` and `ConverseStream` both
+receive the capped output limit.
 
 Note: route `fast` lists `mock-small` before `gpt-4o-mini`. With the default
 `priority` strategy, `fast` stays on the mock provider. Use `smart` for OpenAI,
@@ -534,6 +555,10 @@ at load time.
 - `keys` — gateway keys with `budget_usd`, `rate_limit_rpm`, `allowed_routes`.
   With no keys, authentication is off (logged as a warning). Virtual keys
   accept `expires_at` (RFC 3339) and get 401 after that time.
+- `budget.default_max_output_tokens` — output token cap for requests from keys
+  or teams with a daily budget, when the request sets no `max_tokens`. The cap
+  is lowered further when the remaining budget pays for fewer tokens. Default
+  4096.
 - `models[].kind` — `chat` (default), `embedding`, `image` or `audio`. Non-chat
   models are called by their model name on the matching endpoint.
 - `admin` — admin key for `/admin/v1/...`. A key can also come from `key_env`.
@@ -584,7 +609,10 @@ tool list and call client, webhook plugin decisions, virtual key expiry, the
 admin audit log, the reload endpoint, the config reload handler swap (new
 config takes effect, bad or missing config keeps the old handler), the gateway
 with a Bedrock provider (chat, streaming and Responses API against a fake
-Converse endpoint), streaming output guardrails, embedding-based semantic
+Converse endpoint, including budget-capped `maxTokens` and a 402 before the
+Bedrock call), hard budget checks (max_tokens cap, default output cap,
+unlimited keys, blocked requests and in-flight budget reservation for parallel
+requests), streaming output guardrails, embedding-based semantic
 cache and the Responses API drop-in.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
@@ -616,6 +644,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
 - The Responses API supports text, images, instructions, function tools and
   streaming. It does not store responses on the server, so
   `previous_response_id`, built-in tools and file inputs are not supported.
+- Budgets are enforced before each chat call with an estimated prompt size
+  (2x the token estimate plus 16) and a capped output limit. The final charge
+  uses provider usage. In-flight reservations are kept per process: with
+  Redis and several gateway instances, spend is shared but a short burst can
+  still pass the check on two instances at the same time. Embedding, image and
+  audio calls check only the spend so far.
 - Config reload does not change `server` (listen address, timeouts, log level),
   `redis`, `oidc` or `cluster` settings. Restart the gateway for those.
 - The Bedrock provider handles text content and function tools only. Images,

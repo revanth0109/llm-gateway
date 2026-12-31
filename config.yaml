@@ -35,6 +35,11 @@ guardrails:
   blocked_input_patterns: []
   blocked_output_patterns: []
 
+budget:
+  # Cap max_tokens for keys with a daily budget when the request sets no
+  # output limit. Larger requests are lowered to fit the remaining budget.
+  default_max_output_tokens: 4096
+
 routing:
   default: fast
   strategy: priority        # priority | cheapest | weighted
@@ -191,6 +196,11 @@ keys:
     budget_usd: 5.00        # daily budget in USD, 0 means unlimited
     rate_limit_rpm: 120
     allowed_routes: ["*"]
+  # To cap Bedrock spend, allow only the Bedrock route and set a daily budget:
+  # - name: bedrock-app
+  #   value: "sk-gw-bedrock-0001"
+  #   budget_usd: 5.00
+  #   allowed_routes: [bedrock]
 
 # Admin API for virtual keys and teams. Any non-empty key turns admin on.
 # The admin key can be set here or through admin.key_env.

@@ -39,6 +39,7 @@ type Config struct {
 	Redis      RedisConfig               `yaml:"redis"`
 	Cache      CacheConfig               `yaml:"cache"`
 	Guardrails GuardrailConfig           `yaml:"guardrails"`
+	Budget     BudgetConfig              `yaml:"budget"`
 	Routing    RoutingConfig             `yaml:"routing"`
 	Providers  map[string]ProviderConfig `yaml:"providers"`
 	Models     map[string]ModelConfig    `yaml:"models"`
@@ -87,6 +88,13 @@ type GuardrailConfig struct {
 	RedactOutput          bool     `yaml:"redact_output"`
 	BlockedInputPatterns  []string `yaml:"blocked_input_patterns"`
 	BlockedOutputPatterns []string `yaml:"blocked_output_patterns"`
+}
+
+// BudgetConfig controls how daily USD budgets are enforced.
+type BudgetConfig struct {
+	// DefaultMaxOutputTokens caps max_tokens for requests from keys or teams
+	// with a daily budget, when the request sets no output limit.
+	DefaultMaxOutputTokens int `yaml:"default_max_output_tokens"`
 }
 
 type RoutingConfig struct {
@@ -229,6 +237,7 @@ func Default() *Config {
 			PIIEntities:   []string{"email", "phone", "ssn", "credit_card", "api_key"},
 			RedactOutput:  true,
 		},
+		Budget: BudgetConfig{DefaultMaxOutputTokens: 4096},
 		Routing: RoutingConfig{
 			Strategy:     "priority",
 			MaxAttempts:  2,
@@ -297,6 +306,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Cache.SemanticMaxEntries <= 0 {
 		c.Cache.SemanticMaxEntries = 500
+	}
+	if c.Budget.DefaultMaxOutputTokens < 0 {
+		add("budget.default_max_output_tokens must not be negative, got %d", c.Budget.DefaultMaxOutputTokens)
+	}
+	if c.Budget.DefaultMaxOutputTokens == 0 {
+		c.Budget.DefaultMaxOutputTokens = 4096
 	}
 	if c.Routing.MaxAttempts <= 0 {
 		c.Routing.MaxAttempts = 2

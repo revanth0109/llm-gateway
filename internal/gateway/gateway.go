@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -74,6 +76,12 @@ type Gateway struct {
 	limiter   ratelimit.Limiter
 	log       *slog.Logger
 	now       func() time.Time
+
+	// reserveMu guards reserved, the worst-case USD cost of requests that
+	// passed the budget check and have not finished yet. Keys are key names
+	// and "team:<name>" for teams.
+	reserveMu sync.Mutex
+	reserved  map[string]float64
 }
 
 func New(d Deps) *Gateway {
@@ -106,6 +114,7 @@ func New(d Deps) *Gateway {
 		limiter:   d.Limiter,
 		log:       d.Log,
 		now:       time.Now,
+		reserved:  map[string]float64{},
 	}
 	for _, k := range d.Config.Keys {
 		g.keys = append(g.keys, configKey{hash: keystore.HashValue(k.Value), cfg: k})
@@ -366,13 +375,6 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Budget check before any paid work.
-	if msg, over := g.budgetBlocked(ctx, principal); over {
-		g.writeError(w, http.StatusPaymentRequired, "budget_exceeded", "insufficient_quota", msg)
-		finish(http.StatusPaymentRequired, "bypass", nil)
-		return
-	}
-
 	blocked, findings := g.checkInput(&req)
 	g.recordFindings(ctx, "input", findings)
 	if blocked != "" {
@@ -413,6 +415,18 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 		finish(http.StatusForbidden, "bypass", nil)
 		return
 	}
+
+	// Budget check before any paid work. With a daily budget, max_tokens is
+	// capped so the worst-case cost of this request fits the budget, and the
+	// amount is reserved until the request ends.
+	reservation, budgetMsg := g.planBudget(ctx, principal, targets, promptTokens, &req)
+	if budgetMsg != "" {
+		span.SetStatus(codes.Error, "budget exceeded")
+		g.writeError(w, http.StatusPaymentRequired, "budget_exceeded", "insufficient_quota", budgetMsg)
+		finish(http.StatusPaymentRequired, "bypass", nil)
+		return
+	}
+	defer reservation.release()
 
 	cacheable := g.cacheable(&req)
 	cacheState := "bypass"
@@ -714,6 +728,149 @@ func (g *Gateway) budgetBlocked(ctx context.Context, p Principal) (string, bool)
 		}
 	}
 	return "", false
+}
+
+// budgetReservation is the worst-case cost of a request in flight. release
+// frees the amount after usage is recorded, so spend and reservation never
+// both count or both disappear.
+type budgetReservation struct {
+	g      *Gateway
+	key    string
+	team   string
+	amount float64
+	once   sync.Once
+}
+
+func (r *budgetReservation) release() {
+	if r == nil || r.g == nil {
+		return
+	}
+	r.once.Do(func() {
+		g := r.g
+		g.reserveMu.Lock()
+		defer g.reserveMu.Unlock()
+		g.releaseLocked(r.key, r.amount)
+		if r.team != "" {
+			g.releaseLocked("team:"+r.team, r.amount)
+		}
+	})
+}
+
+func (g *Gateway) releaseLocked(name string, amount float64) {
+	left := g.reserved[name] - amount
+	if left <= 1e-12 {
+		delete(g.reserved, name)
+		return
+	}
+	g.reserved[name] = left
+}
+
+// planBudget enforces the daily USD budget before a paid chat call. It reads
+// spend and in-flight reservations, caps max_tokens so the worst-case cost of
+// the request fits in the remaining budget, and reserves that cost until the
+// request ends. A nil reservation means no budget applies to the principal.
+func (g *Gateway) planBudget(ctx context.Context, p Principal, targets []router.Target, promptTokens int, req *llm.ChatRequest) (*budgetReservation, string) {
+	if p.BudgetUSD <= 0 && (p.Team == "" || p.TeamBudgetUSD <= 0) {
+		return nil, ""
+	}
+	// The prompt token estimate is rough, so use a safety margin of 2x + 16
+	// tokens for the input cost of the request.
+	inTokens := promptTokens*2 + 16
+	inPrice, outPrice := 0.0, 0.0
+	for _, t := range targets {
+		if t.InputPrice > inPrice {
+			inPrice = t.InputPrice
+		}
+		if t.OutputPrice > outPrice {
+			outPrice = t.OutputPrice
+		}
+	}
+	inputCost := float64(inTokens) / 1e6 * inPrice
+	today := g.now()
+
+	g.reserveMu.Lock()
+	defer g.reserveMu.Unlock()
+	remaining, limited := 0.0, false
+	if p.BudgetUSD > 0 {
+		spent, err := g.usage.SpentOn(ctx, p.Name, today)
+		if err != nil {
+			g.log.Warn("read spend", "err", err)
+		}
+		if spent >= p.BudgetUSD {
+			return nil, fmt.Sprintf("daily budget of %.2f USD is used up (spent %.4f USD today)", p.BudgetUSD, spent)
+		}
+		reserved := g.reserved[p.Name]
+		left := p.BudgetUSD - spent - reserved
+		if left <= 0 {
+			return nil, fmt.Sprintf("daily budget of %.2f USD is in use by requests in progress (spent %.4f USD today, %.4f USD reserved)", p.BudgetUSD, spent, reserved)
+		}
+		remaining, limited = left, true
+	}
+	if p.Team != "" && p.TeamBudgetUSD > 0 {
+		teamKey := "team:" + p.Team
+		spent, err := g.usage.SpentOn(ctx, teamKey, today)
+		if err != nil {
+			g.log.Warn("read team spend", "err", err)
+		}
+		if spent >= p.TeamBudgetUSD {
+			return nil, fmt.Sprintf("daily team budget of %.2f USD is used up (spent %.4f USD today)", p.TeamBudgetUSD, spent)
+		}
+		reserved := g.reserved[teamKey]
+		left := p.TeamBudgetUSD - spent - reserved
+		if left <= 0 {
+			return nil, fmt.Sprintf("daily team budget of %.2f USD is in use by requests in progress (spent %.4f USD today, %.4f USD reserved)", p.TeamBudgetUSD, spent, reserved)
+		}
+		if !limited || left < remaining {
+			remaining, limited = left, true
+		}
+	}
+	if !limited {
+		return nil, ""
+	}
+
+	if inputCost >= remaining {
+		return nil, fmt.Sprintf("request would exceed the daily budget: estimated input cost is %.6f USD, remaining budget is %.6f USD", inputCost, remaining)
+	}
+	desired := req.MaxOutputTokens()
+	implicit := desired <= 0
+	if implicit {
+		desired = g.cfg.Budget.DefaultMaxOutputTokens
+		if desired <= 0 {
+			desired = 4096
+		}
+	}
+	limit := desired
+	if outPrice > 0 {
+		affordable := int(math.Floor((remaining - inputCost) / outPrice * 1e6))
+		if affordable < 1 {
+			return nil, fmt.Sprintf("request would exceed the daily budget: %.6f USD is left, not enough for one output token", remaining)
+		}
+		if limit > affordable {
+			limit = affordable
+		}
+	}
+	setOutputLimit(req, limit, implicit)
+	amount := inputCost + float64(limit)/1e6*outPrice
+	g.reserved[p.Name] += amount
+	r := &budgetReservation{g: g, key: p.Name, amount: amount}
+	if p.Team != "" && p.TeamBudgetUSD > 0 {
+		r.team = p.Team
+		g.reserved["team:"+p.Team] += amount
+	}
+	return r, ""
+}
+
+// setOutputLimit writes the capped output token limit on the request. An
+// explicit client limit is only lowered; a missing limit becomes max_tokens.
+func setOutputLimit(req *llm.ChatRequest, limit int, implicit bool) {
+	if !implicit && req.MaxOutputTokens() <= limit {
+		return
+	}
+	if req.MaxCompletionTokens != nil {
+		req.MaxCompletionTokens = &limit
+		return
+	}
+	req.MaxTokens = &limit
 }
 
 // checkInput applies guardrails to every message. Returned findings are for
