@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -115,15 +116,6 @@ func (a *API) createBudgetRequest(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_budget", "invalid_request_error", msg)
 			return
 		}
-		pending, err := a.budgetReqs.List(r.Context(), "", team, budgetreq.StatusPending)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
-			return
-		}
-		if len(pending) > 0 {
-			writeError(w, http.StatusConflict, "request_pending", "invalid_request_error", fmt.Sprintf("team %q already has a pending budget request", team))
-			return
-		}
 		req.Team = team
 		req.CurrentDailyBudgetUSD = t.BudgetUSD
 		req.CurrentMonthlyBudgetUSD = t.MonthlyBudgetUSD
@@ -137,20 +129,19 @@ func (a *API) createBudgetRequest(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_budget", "invalid_request_error", msg)
 			return
 		}
-		pending, err := a.budgetReqs.List(r.Context(), p.Name, "", budgetreq.StatusPending)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
-			return
-		}
-		if len(pending) > 0 {
-			writeError(w, http.StatusConflict, "request_pending", "invalid_request_error", "this key already has a pending budget request")
-			return
-		}
 		req.Key = p.Name
 		req.CurrentDailyBudgetUSD = k.BudgetUSD
 		req.CurrentMonthlyBudgetUSD = k.MonthlyBudgetUSD
 	}
 	if err := a.budgetReqs.Create(r.Context(), req); err != nil {
+		if errors.Is(err, budgetreq.ErrPending) {
+			msg := "this key already has a pending budget request"
+			if req.Team != "" {
+				msg = fmt.Sprintf("team %q already has a pending budget request", req.Team)
+			}
+			writeError(w, http.StatusConflict, "request_pending", "invalid_request_error", msg)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
 		return
 	}
@@ -201,7 +192,9 @@ func (a *API) reviewer(r *http.Request) string {
 }
 
 // adminApproveBudgetRequest raises the budget of the key or team in a pending
-// request.
+// request. The request is claimed atomically before the budget changes, so two
+// admins cannot approve it, and a rejection cannot win the race after a budget
+// change. If the budget update fails, the claim is undone.
 func (a *API) adminApproveBudgetRequest(w http.ResponseWriter, r *http.Request) {
 	var in budgetReviewIn
 	if err := decodeOptionalJSON(w, r, &in); err != nil {
@@ -212,14 +205,21 @@ func (a *API) adminApproveBudgetRequest(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	req, err := a.budgetReqs.Resolve(r.Context(), req.ID, budgetreq.StatusApproved, a.reviewer(r), strings.TrimSpace(in.Note), time.Now().UTC())
+	if err != nil {
+		a.writeBudgetReviewError(w, err)
+		return
+	}
 	var detail string
 	if req.Team != "" {
 		t, found, err := a.keys.GetTeam(r.Context(), req.Team)
 		if err != nil {
+			a.reopenBudgetRequest(req.ID)
 			writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 			return
 		}
 		if !found {
+			a.reopenBudgetRequest(req.ID)
 			writeError(w, http.StatusConflict, "team_missing", "invalid_request_error", "the team for this request no longer exists")
 			return
 		}
@@ -230,6 +230,7 @@ func (a *API) adminApproveBudgetRequest(w http.ResponseWriter, r *http.Request) 
 			t.MonthlyBudgetUSD = req.MonthlyBudgetUSD
 		}
 		if err := a.keys.PutTeam(r.Context(), t); err != nil {
+			a.reopenBudgetRequest(req.ID)
 			writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 			return
 		}
@@ -237,6 +238,7 @@ func (a *API) adminApproveBudgetRequest(w http.ResponseWriter, r *http.Request) 
 	} else {
 		k, found := a.findKey(r, req.Key)
 		if !found {
+			a.reopenBudgetRequest(req.ID)
 			writeError(w, http.StatusConflict, "key_missing", "invalid_request_error", "the key for this request no longer exists")
 			return
 		}
@@ -247,19 +249,11 @@ func (a *API) adminApproveBudgetRequest(w http.ResponseWriter, r *http.Request) 
 			k.MonthlyBudgetUSD = req.MonthlyBudgetUSD
 		}
 		if err := a.keys.PutKey(r.Context(), k); err != nil {
+			a.reopenBudgetRequest(req.ID)
 			writeError(w, http.StatusInternalServerError, "keystore_error", "server_error", err.Error())
 			return
 		}
 		detail = fmt.Sprintf("key=%s daily=%.2f monthly=%.2f", req.Key, k.BudgetUSD, k.MonthlyBudgetUSD)
-	}
-	now := time.Now().UTC()
-	req.Status = budgetreq.StatusApproved
-	req.ReviewedBy = a.reviewer(r)
-	req.ReviewedAt = &now
-	req.ReviewNote = strings.TrimSpace(in.Note)
-	if err := a.budgetReqs.Update(r.Context(), req); err != nil {
-		writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
-		return
 	}
 	a.recordAudit(r, "approve", "budget_request", req.ID, detail)
 	writeJSON(w, req)
@@ -276,17 +270,35 @@ func (a *API) adminRejectBudgetRequest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	now := time.Now().UTC()
-	req.Status = budgetreq.StatusRejected
-	req.ReviewedBy = a.reviewer(r)
-	req.ReviewedAt = &now
-	req.ReviewNote = strings.TrimSpace(in.Note)
-	if err := a.budgetReqs.Update(r.Context(), req); err != nil {
-		writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
+	req, err := a.budgetReqs.Resolve(r.Context(), req.ID, budgetreq.StatusRejected, a.reviewer(r), strings.TrimSpace(in.Note), time.Now().UTC())
+	if err != nil {
+		a.writeBudgetReviewError(w, err)
 		return
 	}
 	a.recordAudit(r, "reject", "budget_request", req.ID, fmt.Sprintf("%s note=%s", requestTarget(req), req.ReviewNote))
 	writeJSON(w, req)
+}
+
+// reopenBudgetRequest undoes a review claim when the budget update fails.
+func (a *API) reopenBudgetRequest(id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := a.budgetReqs.Reopen(ctx, id); err != nil {
+		a.log.Warn("could not reopen budget request after failed approval", "id", id, "err", err)
+	}
+}
+
+// writeBudgetReviewError reports a failed atomic review, including the case
+// where another admin reviewed the request first.
+func (a *API) writeBudgetReviewError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, budgetreq.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "invalid_request_error", "budget request not found")
+	case errors.Is(err, budgetreq.ErrReviewed):
+		writeError(w, http.StatusConflict, "already_reviewed", "invalid_request_error", "budget request has already been reviewed")
+	default:
+		writeError(w, http.StatusInternalServerError, "budget_request_error", "server_error", err.Error())
+	}
 }
 
 // pendingBudgetRequest loads a request by path id and checks that it is still

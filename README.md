@@ -375,7 +375,10 @@ curl -sS -X POST http://127.0.0.1:8080/admin/v1/budget-requests/<id>/reject \
 
 Approval updates the key or team budget at once. A key can list its own
 requests and its team requests with `GET /v1/budget-requests`. Every request,
-approval and rejection is added to the audit log.
+approval and rejection is added to the audit log. The pending check and the
+creation are one atomic step, and a review claims a pending request atomically.
+So two simultaneous requests cannot make two pending requests, and two admins
+cannot review the same request twice.
 
 In Redis, virtual keys use two hashes: `gw:keystore:keys` (name -> key JSON
 with `value_hash`) and `gw:keystore:values` (value hash -> name). At startup,
@@ -660,7 +663,8 @@ unlimited keys, blocked requests and in-flight budget reservation for parallel
 requests, monthly limits and monthly output caps), budget increase requests
 for keys and teams (required reason, validation, one pending request per key or
 team, team membership check, admin approve and reject, key and team budget
-update, audit entries, memory and Redis stores), streaming
+update, audit entries, atomic pending target checks and single review,
+concurrent request and review tests, memory and Redis stores), streaming
 output guardrails, embedding-based semantic cache and the Responses API drop-in.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
@@ -699,8 +703,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
   short burst can still pass the check on two instances at the same time.
   Embedding, image and audio calls check only the spend so far. A budget
   request can only raise a budget. A virtual key and a team can each have one
-  pending request at a time. A team request needs a key that belongs to that
-  team. Config keys need a config edit instead. Month and day limits use UTC.
+  pending request at a time, also under simultaneous requests. A team request
+  needs a key that belongs to that team. Config keys need a config edit
+  instead. Month and day limits use UTC.
 - Config reload does not change `server` (listen address, timeouts, log level),
   `redis`, `oidc` or `cluster` settings. Restart the gateway for those.
 - The Bedrock provider handles text content and function tools only. Images,

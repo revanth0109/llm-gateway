@@ -3,10 +3,13 @@ package gateway_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -482,6 +485,178 @@ func TestTeamBudgetIncreaseRequests(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("team approve audit entry missing: %v", auditOut)
+	}
+}
+
+func TestBudgetRequestConcurrency(t *testing.T) {
+	h := newHarness(t, func(c *config.Config) { c.Admin.Key = "admin-secret" })
+
+	resp := adminReq(t, h, http.MethodPost, "/admin/v1/keys",
+		`{"name":"app","budget_usd":5,"monthly_budget_usd":50,"allowed_routes":["*"]}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create key status = %d", resp.StatusCode)
+	}
+	value, _ := decode(t, resp)["value"].(string)
+	if value == "" {
+		t.Fatal("created key has no value")
+	}
+
+	post := func(path, auth, body string) (int, map[string]any, error) {
+		req, err := http.NewRequest(http.MethodPost, h.srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+auth)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			return resp.StatusCode, nil, err
+		}
+		return resp.StatusCode, out, nil
+	}
+
+	// Many simultaneous requests from one key: only one may be created.
+	const workers = 10
+	start := make(chan struct{})
+	var created, conflict, failed int32
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			code, _, err := post("/v1/budget-requests", value,
+				`{"daily_budget_usd":10,"reason":"Concurrent requests from the same key"}`)
+			if err != nil {
+				atomic.AddInt32(&failed, 1)
+				return
+			}
+			switch code {
+			case http.StatusCreated:
+				atomic.AddInt32(&created, 1)
+			case http.StatusConflict:
+				atomic.AddInt32(&conflict, 1)
+			default:
+				atomic.AddInt32(&failed, 1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if failed != 0 || created != 1 || conflict != workers-1 {
+		t.Fatalf("concurrent creates: created=%d conflict=%d failed=%d", created, conflict, failed)
+	}
+
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/budget-requests?key=app&status=pending", "")
+	pending := decode(t, resp)
+	data, _ := pending["data"].([]any)
+	if len(data) != 1 {
+		t.Fatalf("pending requests after concurrent creates = %v", pending)
+	}
+	id, _ := data[0].(map[string]any)["id"].(string)
+
+	// Many simultaneous approvals: only one admin may win.
+	start = make(chan struct{})
+	var approved, already, bad int32
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			code, _, err := post("/admin/v1/budget-requests/"+id+"/approve", "admin-secret", `{"note":"Approved for launch"}`)
+			if err != nil {
+				atomic.AddInt32(&bad, 1)
+				return
+			}
+			switch code {
+			case http.StatusOK:
+				atomic.AddInt32(&approved, 1)
+			case http.StatusConflict:
+				atomic.AddInt32(&already, 1)
+			default:
+				atomic.AddInt32(&bad, 1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if bad != 0 || approved != 1 || already != workers-1 {
+		t.Fatalf("concurrent approvals: approved=%d conflict=%d bad=%d", approved, already, bad)
+	}
+
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/keys/app", "")
+	keyOut := decode(t, resp)
+	if keyOut["budget_usd"] != 10.0 || keyOut["monthly_budget_usd"] != 50.0 {
+		t.Fatalf("key budgets after concurrent approvals = %v", keyOut)
+	}
+
+	// Exactly one approval is written to the audit log.
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/audit?limit=50", "")
+	auditOut := decode(t, resp)
+	approveEntries := 0
+	for _, e := range auditOut["data"].([]any) {
+		ent, _ := e.(map[string]any)
+		if ent["action"] == "approve" && ent["kind"] == "budget_request" && ent["name"] == id {
+			approveEntries++
+		}
+	}
+	if approveEntries != 1 {
+		t.Fatalf("approve audit entries = %d, want 1", approveEntries)
+	}
+
+	// Approve and reject racing: only one review wins, and the budget changes
+	// only when approve wins.
+	code, reqBody, err := post("/v1/budget-requests", value,
+		`{"daily_budget_usd":20,"reason":"Second request to race approve and reject"}`)
+	if err != nil || code != http.StatusCreated {
+		t.Fatalf("second request: status=%d err=%v", code, err)
+	}
+	id2, _ := reqBody["id"].(string)
+
+	start = make(chan struct{})
+	var approveCode, rejectCode int32
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		code, _, _ := post("/admin/v1/budget-requests/"+id2+"/approve", "admin-secret", `{"note":"yes"}`)
+		atomic.StoreInt32(&approveCode, int32(code))
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		code, _, _ := post("/admin/v1/budget-requests/"+id2+"/reject", "admin-secret", `{"note":"no"}`)
+		atomic.StoreInt32(&rejectCode, int32(code))
+	}()
+	close(start)
+	wg.Wait()
+	a, rj := int(atomic.LoadInt32(&approveCode)), int(atomic.LoadInt32(&rejectCode))
+	if !((a == http.StatusOK && rj == http.StatusConflict) || (a == http.StatusConflict && rj == http.StatusOK)) {
+		t.Fatalf("approve/reject race codes: approve=%d reject=%d", a, rj)
+	}
+
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/budget-requests?key=app", "")
+	allOut := decode(t, resp)
+	var finalStatus string
+	for _, e := range allOut["data"].([]any) {
+		ent, _ := e.(map[string]any)
+		if ent["id"] == id2 {
+			finalStatus, _ = ent["status"].(string)
+		}
+	}
+	resp = adminReq(t, h, http.MethodGet, "/admin/v1/keys/app", "")
+	keyOut = decode(t, resp)
+	wantDaily := 10.0
+	if finalStatus == "approved" {
+		wantDaily = 20.0
+	}
+	if keyOut["budget_usd"] != wantDaily {
+		t.Fatalf("race result status=%q budget=%v, want daily %v", finalStatus, keyOut["budget_usd"], wantDaily)
 	}
 }
 
