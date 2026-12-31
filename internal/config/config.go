@@ -119,6 +119,7 @@ type ProviderConfig struct {
 
 	// Bedrock provider options. Credentials come from the standard AWS
 	// environment (env vars, shared config, SSO or an IAM role).
+	// BaseURL is optional and overrides the Bedrock endpoint.
 	Region string `yaml:"region"`
 
 	// Mock provider options.

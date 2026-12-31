@@ -514,7 +514,8 @@ at load time.
 - `providers` — `type: openai` works with any OpenAI-compatible API through
   `base_url`. `type: anthropic` calls the Anthropic Messages API, `type: gemini`
   calls Google Gemini, `type: bedrock` calls AWS Bedrock (`region` is required,
-  credentials come from the standard AWS chain), `type: mock` is local.
+  credentials come from the standard AWS chain, optional `base_url` sets the
+  endpoint), `type: mock` is local.
   `api_key_env` names one key. For a key pool, use `api_keys` and/or
   `api_key_envs`; requests rotate over the keys and fail over on retryable
   errors.
@@ -580,8 +581,11 @@ keys, the Bedrock, Anthropic and Gemini providers against fake endpoints
 (request translation, text, images, tools, streaming, error status mapping),
 the provider key pool, OIDC RS256 token and session checks, the MCP
 tool list and call client, webhook plugin decisions, virtual key expiry, the
-admin audit log, the reload endpoint, streaming output guardrails,
-embedding-based semantic cache and the Responses API drop-in.
+admin audit log, the reload endpoint, the config reload handler swap (new
+config takes effect, bad or missing config keeps the old handler), the gateway
+with a Bedrock provider (chat, streaming and Responses API against a fake
+Converse endpoint), streaming output guardrails, embedding-based semantic
+cache and the Responses API drop-in.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to send a change, and
 [SECURITY.md](SECURITY.md) for how to report a security problem.

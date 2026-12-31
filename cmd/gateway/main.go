@@ -12,8 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -150,14 +148,15 @@ func run() error {
 		log.Info("memory backend in use", "cache_max_entries", cfg.Cache.MaxEntries)
 	}
 
-	var current atomic.Pointer[http.Handler]
-	var reload func() error
-	var reloadMu sync.Mutex
-	setHandler := func(h http.Handler) { current.Store(&h) }
+	handlers := &handlerStore{}
+	rl := &reloadable{store: handlers, path: *path, log: log}
 
 	// buildHandler turns one config into a complete HTTP handler. A reload
 	// calls it again with the new config and swaps the handler in place.
 	buildHandler := func(c *config.Config) (http.Handler, int, error) {
+		if c.Server.Addr != cfg.Server.Addr {
+			log.Warn("server.addr change needs a restart; keeping the current listen address", "old", cfg.Server.Addr, "new", c.Server.Addr)
+		}
 		providers, err := buildProviders(ctx, c, log)
 		if err != nil {
 			return nil, 0, err
@@ -201,46 +200,18 @@ func run() error {
 		})
 		h := api.New(gw, c, tel, log, api.Services{
 			Audit: auditStore, Keys: keysStore, OIDC: oidcProvider, Cluster: clusterReg, MCP: mcpManager, Plugins: pluginRunner,
-			Reload: reload,
+			Reload: rl.Reload,
 		})
 		return h, len(rt.Routes()), nil
 	}
-
-	configPath := *path
-	reload = func() error {
-		reloadMu.Lock()
-		defer reloadMu.Unlock()
-		// A reload needs a valid config file. Never fall back to the open
-		// local default here; keep the running config instead.
-		c, _, err := config.Load(configPath)
-		if err != nil {
-			return err
-		}
-		if c.Server.Addr != cfg.Server.Addr {
-			log.Warn("server.addr change needs a restart; keeping the current listen address", "old", cfg.Server.Addr, "new", c.Server.Addr)
-		}
-		h, routes, err := buildHandler(c)
-		if err != nil {
-			return err
-		}
-		setHandler(h)
-		log.Info("config reloaded", "path", configPath, "routes", routes)
-		return nil
-	}
+	rl.build = buildHandler
 
 	initial, routeCount, err := buildHandler(cfg)
 	if err != nil {
 		return err
 	}
-	setHandler(initial)
-	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := current.Load()
-		if h == nil {
-			http.NotFound(w, r)
-			return
-		}
-		(*h).ServeHTTP(w, r)
-	})
+	handlers.set(initial)
+	configPath := *path
 
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
@@ -251,7 +222,7 @@ func run() error {
 			case <-ctx.Done():
 				return
 			case <-hup:
-				if err := reload(); err != nil {
+				if err := rl.Reload(); err != nil {
 					log.Warn("config reload failed", "err", err)
 					continue
 				}
@@ -264,7 +235,7 @@ func run() error {
 
 	srv := &http.Server{
 		Addr:              cfg.Server.Addr,
-		Handler:           root,
+		Handler:           handlers,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       cfg.Server.ReadTimeout.Duration,
 		WriteTimeout:      cfg.Server.WriteTimeout.Duration,
@@ -301,9 +272,10 @@ func buildProviders(ctx context.Context, cfg *config.Config, log *slog.Logger) (
 		switch pc.Type {
 		case "bedrock":
 			b, err := provider.NewBedrock(ctx, provider.BedrockConfig{
-				Name:    name,
-				Region:  pc.Region,
-				Timeout: pc.Timeout.Duration,
+				Name:         name,
+				Region:       pc.Region,
+				Timeout:      pc.Timeout.Duration,
+				BaseEndpoint: pc.BaseURL,
 			})
 			if err != nil {
 				return nil, err

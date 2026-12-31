@@ -323,6 +323,14 @@ try {
   #ov-recent th:nth-child(6), #ov-recent th:nth-child(7), #ov-recent td:nth-child(6), #ov-recent td:nth-child(7),
   #logs th:nth-child(9), #logs th:nth-child(10), #logs td:nth-child(9), #logs td:nth-child(10),
   #u-days th:last-child, #u-days td:last-child { text-align: right; }
+  #keys td { white-space: normal; }
+  #keys td, #keys th { padding-left: 10px; padding-right: 10px; }
+  #keys td:first-child { min-width: 170px; }
+  #keys td:nth-child(2), #keys td:nth-child(3), #keys td:nth-child(4), #keys td:nth-child(5),
+  #keys td:nth-child(7), #keys td:nth-child(8), #keys td:nth-child(9) { white-space: nowrap; }
+  #keys .row-actions { flex-wrap: nowrap; }
+  #audit td { white-space: normal; }
+  #audit td:nth-child(1), #audit td:nth-child(2), #audit td:nth-child(3), #audit td:nth-child(4) { white-space: nowrap; }
   .empty-state { padding: 28px 18px; text-align: center; color: var(--muted); font-size: 13px; }
   .empty-state.err, .err-box { color: var(--bad); }
   .muted { color: var(--muted); }
@@ -857,6 +865,13 @@ function fmtTime(at) {
   if (isNaN(d.getTime())) return String(at);
   return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
 }
+function fmtDateTime(at) {
+  if (!at) return '—';
+  const d = new Date(at);
+  if (isNaN(d.getTime())) return String(at);
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
 function errorText(e) { return String(e && e.message ? e.message : e); }
 
 function toast(msg) {
@@ -1335,7 +1350,7 @@ async function loadKeys() {
         k.budget_usd ? money(k.budget_usd) : '—',
         k.rate_limit_rpm || '—',
         (k.allowed_routes || []).map(esc).join(', ') || 'All',
-        k.expires_at ? '<span class="t-mono">' + esc(fmtTime(k.expires_at)) + '</span>' : 'Never',
+        k.expires_at ? '<span class="t-mono">' + esc(fmtDateTime(k.expires_at)) + '</span>' : 'Never',
         state,
         '<div class="row-actions"><button class="btn sm" data-action="toggle" data-name="' + esc(k.name) + '">' + (k.disabled ? 'Enable' : 'Disable') + '</button><button class="btn sm danger" data-action="delete" data-name="' + esc(k.name) + '">Delete</button></div>'
       ];
